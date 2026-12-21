@@ -15,7 +15,7 @@ It runs [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcrib
 - A recording stops by itself after 10 minutes.
 - **Correct a transcript:** fix the latest pasted transcript in place, select it and press Ctrl+Alt+C. It is saved to `data/corrections.jsonl` as the correction of your latest dictation; a beep and a green glow confirm it. Selecting the unchanged transcript and pressing it marks it as checked and correct. Correct before you dictate again: the hotkey always applies to the latest dictation.
 - **Read aloud:** select text and press Ctrl+Alt+Space; press it again to stop. The glow is teal while it speaks, and grey for 3 s if nothing was selected. Speech starts about 20 to 50 ms after the text is copied. Starting a dictation also stops it.
-- The selection is copied with Ctrl+Insert, not Ctrl+C, so pressing it in a terminal with nothing selected does not interrupt the running command. The previous clipboard text is put back afterwards; if the clipboard held something other than text, such as an image, the selected text replaces it.
+- The selection is copied with Ctrl+Insert, not Ctrl+C, so pressing it in a terminal with nothing selected does not interrupt the running command. The previous clipboard text is put back afterwards, marked so that Windows keeps it out of the clipboard history; if the clipboard held something other than text, such as an image, the selected text replaces it.
 
 ## Requirements
 
@@ -92,8 +92,9 @@ To uninstall, remove the task and delete the folder. The folder contains your re
 {"id": "20261220-170610-976", "audio": "20261220-170610-976.wav", "text": "the corrected text", "original": "the model's text", "corrected": "2026-12-20T17:08:02.114"}
 ```
 
-- Nothing is uploaded, and nothing is downloaded after setup: both models and the voices load from `models/`, so the service also starts without a network. Text you have read aloud is not saved.
+- Verbatype uploads nothing, and nothing is downloaded after setup: both models and the voices load from `models/`, so the service also starts without a network. Text you have read aloud is not saved.
 - Nothing is deleted either. `data/` grows until you clean it, and it holds everything you dictated, including anything private you said aloud. It is in `.gitignore`; keep it out of any fork you publish.
+- Each transcript also goes through the Windows clipboard. If clipboard history (Win+V) is on, it is listed there, and if you have turned on clipboard sync across devices, Windows uploads it to your Microsoft account.
 - `dictate.log` gets one line per dictation (length and timing, not the text) and any errors.
 - The audio is saved before transcription and the transcript before the paste, so a failure in a later step does not lose the earlier ones.
 

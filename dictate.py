@@ -124,6 +124,8 @@ WM_HOTKEY, WM_TIMER = 0x0312, 0x0113
 DICTATE, SPEAK, CORRECT = 1, 2, 3  # hotkey ids
 VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, VK_V, VK_INSERT = 0x11, 0x10, 0x12, 0x5B, 0x5C, 0x56, 0x2D
 CF_UNICODETEXT, GMEM_MOVEABLE = 13, 0x2
+# Windows keeps clipboard content that carries this format out of the clipboard history and cloud sync.
+CF_NO_HISTORY = user32.RegisterClipboardFormatW("ExcludeClipboardContentFromMonitorProcessing")
 INPUT_KEYBOARD, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP = 1, 0x1, 0x2
 
 
@@ -192,17 +194,20 @@ def get_clipboard() -> str | None:
         user32.CloseClipboard()
 
 
-def set_clipboard(text: str) -> None:
-    data = ctypes.create_unicode_buffer(text)
-    size = ctypes.sizeof(data)
+def set_clipboard(text: str, *, history: bool = True) -> None:
+    contents = {CF_UNICODETEXT: ctypes.create_unicode_buffer(text)}
+    if not history:
+        contents[CF_NO_HISTORY] = ctypes.create_unicode_buffer("")  # only its presence matters
     open_clipboard()
     try:
         user32.EmptyClipboard()
-        handle = kernel32.GlobalAlloc(GMEM_MOVEABLE, size)
-        ctypes.memmove(kernel32.GlobalLock(handle), data, size)
-        kernel32.GlobalUnlock(handle)
-        if not user32.SetClipboardData(CF_UNICODETEXT, handle):
-            raise ctypes.WinError(ctypes.get_last_error())
+        for fmt, data in contents.items():
+            size = ctypes.sizeof(data)
+            handle = kernel32.GlobalAlloc(GMEM_MOVEABLE, size)
+            ctypes.memmove(kernel32.GlobalLock(handle), data, size)
+            kernel32.GlobalUnlock(handle)
+            if not user32.SetClipboardData(fmt, handle):
+                raise ctypes.WinError(ctypes.get_last_error())
     finally:
         user32.CloseClipboard()
 
@@ -238,7 +243,7 @@ def copy_selection() -> str:
         time.sleep(0.01)
     text = get_clipboard() or ""
     if before is not None:
-        set_clipboard(before)
+        set_clipboard(before, history=False)  # it may be a password that its app had kept out of the history
     return text
 
 
