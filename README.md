@@ -9,13 +9,13 @@ It runs [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcrib
 ## Use
 
 - **Hold** Ctrl+Space for 0.4 s or longer and let go to stop, or **tap** it to start and press it again to stop.
-- A beep and a thin glow around the edges of the primary screen show the state: rose while recording, indigo while transcribing, grey for 3 s if something failed.
-- The transcript is copied to the clipboard and pasted with Ctrl+V. This replaces whatever was on the clipboard.
+- A beep and a thin glow around the edges of the primary screen show the state: rose while recording, indigo while transcribing, grey for 3 s if something failed. The start beep and the rose glow come once the microphone delivers audio, so wait for them before you speak; a Bluetooth headset takes about a second.
+- The transcript is copied to the clipboard and pasted with Ctrl+V. This replaces whatever was on the clipboard. If you dictate again before the paste, it waits until you let go of Ctrl.
 - If the model returns no text, `[no speech detected]` is pasted.
 - A recording stops by itself after 10 minutes.
 - **Correct a transcript:** fix the latest pasted transcript in place, select it and press Ctrl+Alt+C. It is saved to `data/corrections.jsonl` as the correction of your latest dictation; a beep and a green glow confirm it. Selecting the unchanged transcript and pressing it marks it as checked and correct. Correct before you dictate again: the hotkey always applies to the latest dictation.
 - **Read aloud:** select text and press Ctrl+Alt+Space; press it again to stop. The glow is teal while it speaks, and grey for 3 s if nothing was selected. Speech starts about 20 to 50 ms after the text is copied. Starting a dictation also stops it.
-- The selection is copied with Ctrl+Insert, not Ctrl+C, so pressing it in a terminal with nothing selected does not interrupt the running command. The previous clipboard text is put back afterwards; if the clipboard held something other than text, such as an image, the selected text replaces it.
+- The selection is copied with Ctrl+Insert, not Ctrl+C, so pressing it in a terminal with nothing selected does not interrupt the running command. The previous clipboard text is put back afterwards, marked so that Windows keeps it out of the clipboard history; if the clipboard held something other than text, such as an image, the selected text replaces it.
 
 ## Requirements
 
@@ -92,8 +92,9 @@ To uninstall, remove the task and delete the folder. The folder contains your re
 {"id": "20261220-170610-976", "audio": "20261220-170610-976.wav", "text": "the corrected text", "original": "the model's text", "corrected": "2026-12-20T17:08:02.114"}
 ```
 
-- Nothing is uploaded, and nothing is downloaded after setup: both models and the voices load from `models/`, so the service also starts without a network. Text you have read aloud is not saved.
+- Verbatype uploads nothing, and nothing is downloaded after setup: both models and the voices load from `models/`, so the service also starts without a network. Text you have read aloud is not saved.
 - Nothing is deleted either. `data/` grows until you clean it, and it holds everything you dictated, including anything private you said aloud. It is in `.gitignore`; keep it out of any fork you publish.
+- Each transcript also goes through the Windows clipboard. If clipboard history (Win+V) is on, it is listed there, and if you have turned on clipboard sync across devices, Windows uploads it to your Microsoft account.
 - `dictate.log` gets one line per dictation (length and timing, not the text) and any errors.
 - The audio is saved before transcription and the transcript before the paste, so a failure in a later step does not lose the earlier ones.
 
@@ -110,7 +111,7 @@ Measured on an RTX 3060 Laptop GPU (6 GB).
 
 - These are the times from 18 real dictations, each made after the GPU had been idle for a few seconds. An idle GPU drops to a low-power state, which adds about 275 ms. Without that, a 3 s recording takes about 70 ms.
 - Read-aloud runs on the CPU (4 threads) and does not use the GPU. Speech starts 16 to 54 ms after the text is copied and is generated about 15 times faster than real time, so it never waits on itself.
-- While idle, the service holds about 2.4 GB of VRAM, 32 MB of RAM and about 0.5% of one CPU core.
+- While idle, the service holds about 2.4 GB of VRAM and uses about 0.5% of one CPU core. Windows keeps about 10 to 30 MB of it in RAM but counts about 3.5 GB as committed memory.
 - Q8_0 is the default because the 4-bit files were never faster on this GPU and changed up to 24% of the words. CUDA was faster than Vulkan and CPU for every file tested.
 
 ## Limits
@@ -127,7 +128,7 @@ Measured on an RTX 3060 Laptop GPU (6 GB).
 
 - **It exits at once with `could not register ctrl+space`:** the hotkey is already registered, usually because another copy is running (for example the scheduled task). Stop that copy or pass another `--hotkey`.
 - **Nothing happens on the hotkey:** check the last lines of `dictate.log`. Without a `ready` line, the model did not load: check that the file is in `models/` and that the GPU has 2.5 GB of free VRAM.
-- **Grey glow:** that dictation failed. The recording is still in `data/` and the error is in `dictate.log`.
+- **Grey glow:** something failed; the error is in `dictate.log`. If it was a transcription, the recording is still in `data/`. If the microphone could not be opened, nothing was recorded.
 
 ## License
 

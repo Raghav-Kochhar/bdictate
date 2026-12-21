@@ -120,10 +120,12 @@ NAMED_KEYS = {
     "scrolllock": 0x91,
     **{f"f{i}": 0x6F + i for i in range(1, 25)},
 }
-WM_HOTKEY, WM_TIMER = 0x0312, 0x0113
+WM_HOTKEY, WM_TIMER, PM_REMOVE = 0x0312, 0x0113, 0x1
 DICTATE, SPEAK, CORRECT = 1, 2, 3  # hotkey ids
 VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, VK_V, VK_INSERT = 0x11, 0x10, 0x12, 0x5B, 0x5C, 0x56, 0x2D
 CF_UNICODETEXT, GMEM_MOVEABLE = 13, 0x2
+# Windows keeps clipboard content that carries this format out of the clipboard history and cloud sync.
+CF_NO_HISTORY = user32.RegisterClipboardFormatW("ExcludeClipboardContentFromMonitorProcessing")
 INPUT_KEYBOARD, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP = 1, 0x1, 0x2
 
 
@@ -131,13 +133,13 @@ def parse_hotkey(spec: str) -> tuple[int, int]:
     *mods, key = spec.lower().split("+")
     unknown = [m for m in mods if m not in MODIFIERS]
     if unknown:
-        raise SystemExit(f"unknown modifier(s) {unknown} in --hotkey {spec!r}; use {sorted(MODIFIERS)}")
+        raise ValueError(f"unknown modifier(s) {unknown}; use {sorted(MODIFIERS)}")
     if key in NAMED_KEYS:
         vk = NAMED_KEYS[key]
-    elif len(key) == 1 and key.isalnum():
+    elif len(key) == 1 and key.isascii() and key.isalnum():
         vk = ord(key.upper())
     else:
-        raise SystemExit(f"unknown key {key!r} in --hotkey {spec!r}")
+        raise ValueError(f"unknown key {key!r}")
     return sum(MODIFIERS[m] for m in mods) | MOD_NOREPEAT, vk
 
 
@@ -192,28 +194,29 @@ def get_clipboard() -> str | None:
         user32.CloseClipboard()
 
 
-def set_clipboard(text: str) -> None:
-    data = ctypes.create_unicode_buffer(text)
-    size = ctypes.sizeof(data)
+def set_clipboard(text: str, *, history: bool = True) -> None:
+    contents = {CF_UNICODETEXT: ctypes.create_unicode_buffer(text)}
+    if not history:
+        contents[CF_NO_HISTORY] = ctypes.create_unicode_buffer("")  # only its presence matters
     open_clipboard()
     try:
         user32.EmptyClipboard()
-        handle = kernel32.GlobalAlloc(GMEM_MOVEABLE, size)
-        ctypes.memmove(kernel32.GlobalLock(handle), data, size)
-        kernel32.GlobalUnlock(handle)
-        if not user32.SetClipboardData(CF_UNICODETEXT, handle):
-            raise ctypes.WinError(ctypes.get_last_error())
+        for fmt, data in contents.items():
+            size = ctypes.sizeof(data)
+            handle = kernel32.GlobalAlloc(GMEM_MOVEABLE, size)
+            ctypes.memmove(kernel32.GlobalLock(handle), data, size)
+            kernel32.GlobalUnlock(handle)
+            if not user32.SetClipboardData(fmt, handle):
+                raise ctypes.WinError(ctypes.get_last_error())
     finally:
         user32.CloseClipboard()
 
 
 def press_ctrl(vk: int, flags: int = 0) -> None:
     """Send Ctrl+<vk> to the focused window."""
-    # The hotkey's own modifiers may still be held; Ctrl+V with Alt held is a different shortcut.
-    deadline = time.monotonic() + 2
-    while time.monotonic() < deadline and any(
-        user32.GetAsyncKeyState(k) & 0x8000 for k in (VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN)
-    ):
+    # Wait until no modifier is held, however long that takes. Ctrl+V with Alt held is a different shortcut, and
+    # if Ctrl is held to record the next dictation, the Ctrl release sent below would end that recording.
+    while any(user32.GetAsyncKeyState(k) & 0x8000 for k in (VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN)):
         time.sleep(0.01)
     keys = [(VK_CONTROL, 0), (vk, flags), (vk, flags | KEYEVENTF_KEYUP), (VK_CONTROL, KEYEVENTF_KEYUP)]
     inputs = (INPUT * len(keys))(*(INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=k, dwFlags=f)) for k, f in keys))
@@ -238,8 +241,17 @@ def copy_selection() -> str:
         time.sleep(0.01)
     text = get_clipboard() or ""
     if before is not None:
-        set_clipboard(before)
+        set_clipboard(before, history=False)  # it may be a password that its app had kept out of the history
     return text
+
+
+def default_device(kind: str) -> int:
+    """Index of the Windows Sound Mapper for "input" or "output", which PortAudio lists first.
+
+    Windows points it at the default device each time it is opened. PortAudio's own default is
+    fixed at startup, so it would miss a headset connected later.
+    """
+    return next(d["index"] for d in sd.query_devices() if d[f"max_{kind}_channels"])
 
 
 def beep(freq: int) -> None:
@@ -271,12 +283,21 @@ class Dictation:
     def start(self) -> None:
         self.chunks = []
         self.started_at = time.monotonic()
-        self.stream = sd.RawInputStream(
-            samplerate=RATE, channels=1, dtype="int16", callback=lambda data, *_: self.chunks.append(bytes(data))
+        stream = sd.RawInputStream(
+            device=default_device("input"),
+            samplerate=RATE,
+            channels=1,
+            dtype="int16",
+            callback=self._on_audio,
         )
-        self.stream.start()
-        beep(880)
-        log.info("recording")
+        stream.start()
+        self.stream = stream  # only once it runs: a set stream means a recording is in progress
+
+    def _on_audio(self, data, *_) -> None:
+        if not self.chunks:  # signal only now: a Bluetooth headset sends its first audio about 1 s after the start
+            beep(880)
+            log.info("recording")
+        self.chunks.append(bytes(data))
 
     def stop(self) -> None:
         assert self.stream is not None
@@ -377,7 +398,7 @@ class Speaker:
         ptts.set_num_threads(TTS_THREADS)
         self.tts = ptts.TTS(str(model), lang="en", quant="q8", voice_catalog=VOICES)
         self.voice = voice
-        self.tts.synth("Ready.", voice=voice)  # warm-up; also downloads the voice on first use
+        self.tts.synth("Ready.", voice=voice)  # warm-up; also loads the voice
         log.info("loaded %s with voice %s in %.0f ms", model.name, voice, (time.perf_counter() - t) * 1000)
         self.thread: threading.Thread | None = None
         self.cancel = threading.Event()
@@ -409,7 +430,9 @@ class Speaker:
             first_ms = None
             block = self.tts.sample_rate // 10  # write 0.1 s at a time so a stop takes effect quickly
             with (
-                sd.OutputStream(samplerate=self.tts.sample_rate, channels=1, dtype="float32") as out,
+                sd.OutputStream(
+                    device=default_device("output"), samplerate=self.tts.sample_rate, channels=1, dtype="float32"
+                ) as out,
                 self.tts.stream(text, voice=self.voice) as audio,
             ):
                 for pcm in audio:
@@ -521,7 +544,7 @@ class Glow:
 
 
 def current_state(d: Dictation, s: Speaker) -> str | None:
-    if d.stream is not None:
+    if d.stream is not None and d.chunks:
         return "recording"
     if d.jobs.unfinished_tasks:
         return "transcribing"
@@ -552,13 +575,15 @@ def main() -> None:
         encoding="utf-8",
         format="%(asctime)s %(levelname)s %(message)s",
     )
-    mods, vk = parse_hotkey(args.hotkey)
     # Registering first also keeps a second copy from starting: the hotkey is already taken.
     for hotkey_id, spec in ((DICTATE, args.hotkey), (SPEAK, args.speak_hotkey), (CORRECT, args.correct_hotkey)):
-        if not user32.RegisterHotKey(None, hotkey_id, *parse_hotkey(spec)):
-            error = f"could not register {spec}: {ctypes.WinError(ctypes.get_last_error())}"
+        try:
+            if not user32.RegisterHotKey(None, hotkey_id, *parse_hotkey(spec)):
+                raise ctypes.WinError(ctypes.get_last_error())
+        except (ValueError, OSError) as e:
+            error = f"could not register {spec}: {e}"
             log.error(error)
-            raise SystemExit(error)  # also printed when run from a console; exit code 1
+            raise SystemExit(error) from None  # also printed when run from a console; exit code 1
     # Measure the screen in physical pixels.
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
     glow = Glow()
@@ -566,14 +591,18 @@ def main() -> None:
     speaker = Speaker(args.tts_model, args.voice)
     # Windows reports only the hotkey press, so a timer watches for its release.
     user32.SetTimer(None, 0, 25, None)
+    msg = wt.MSG()
+    # Drop hotkey presses made while loading: the key is long released, so they would start a recording nobody expects.
+    while user32.PeekMessageW(ctypes.byref(msg), None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE):
+        pass
     log.info(
         "ready: hold %s to dictate, or tap it to start and stop; %s saves a correction; %s reads the selection",
         args.hotkey,
         args.correct_hotkey,
         args.speak_hotkey,
     )
+    mods, vk = parse_hotkey(args.hotkey)
     pressed_at = None  # set while the press that started a recording is still held
-    msg = wt.MSG()
     while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
         try:
             if msg.message == WM_HOTKEY and msg.wParam == CORRECT:
@@ -603,6 +632,7 @@ def main() -> None:
             else:
                 user32.DispatchMessageW(ctypes.byref(msg))
         except Exception:
+            dictation.failed_at = time.monotonic()
             log.exception("hotkey handling failed")
 
 
