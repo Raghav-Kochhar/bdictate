@@ -120,7 +120,7 @@ NAMED_KEYS = {
     "scrolllock": 0x91,
     **{f"f{i}": 0x6F + i for i in range(1, 25)},
 }
-WM_HOTKEY, WM_TIMER = 0x0312, 0x0113
+WM_HOTKEY, WM_TIMER, PM_REMOVE = 0x0312, 0x0113, 0x1
 DICTATE, SPEAK, CORRECT = 1, 2, 3  # hotkey ids
 VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, VK_V, VK_INSERT = 0x11, 0x10, 0x12, 0x5B, 0x5C, 0x56, 0x2D
 CF_UNICODETEXT, GMEM_MOVEABLE = 13, 0x2
@@ -214,11 +214,9 @@ def set_clipboard(text: str, *, history: bool = True) -> None:
 
 def press_ctrl(vk: int, flags: int = 0) -> None:
     """Send Ctrl+<vk> to the focused window."""
-    # The hotkey's own modifiers may still be held; Ctrl+V with Alt held is a different shortcut.
-    deadline = time.monotonic() + 2
-    while time.monotonic() < deadline and any(
-        user32.GetAsyncKeyState(k) & 0x8000 for k in (VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN)
-    ):
+    # Wait until no modifier is held, however long that takes. Ctrl+V with Alt held is a different shortcut, and
+    # if Ctrl is held to record the next dictation, the Ctrl release sent below would end that recording.
+    while any(user32.GetAsyncKeyState(k) & 0x8000 for k in (VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN)):
         time.sleep(0.01)
     keys = [(VK_CONTROL, 0), (vk, flags), (vk, flags | KEYEVENTF_KEYUP), (VK_CONTROL, KEYEVENTF_KEYUP)]
     inputs = (INPUT * len(keys))(*(INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=k, dwFlags=f)) for k, f in keys))
@@ -245,6 +243,15 @@ def copy_selection() -> str:
     if before is not None:
         set_clipboard(before, history=False)  # it may be a password that its app had kept out of the history
     return text
+
+
+def default_device(kind: str) -> int:
+    """Index of the Windows Sound Mapper for "input" or "output", which PortAudio lists first.
+
+    Windows points it at the default device each time it is opened. PortAudio's own default is
+    fixed at startup, so it would miss a headset connected later.
+    """
+    return next(d["index"] for d in sd.query_devices() if d[f"max_{kind}_channels"])
 
 
 def beep(freq: int) -> None:
@@ -276,10 +283,15 @@ class Dictation:
     def start(self) -> None:
         self.chunks = []
         self.started_at = time.monotonic()
-        self.stream = sd.RawInputStream(
-            samplerate=RATE, channels=1, dtype="int16", callback=lambda data, *_: self.chunks.append(bytes(data))
+        stream = sd.RawInputStream(
+            device=default_device("input"),
+            samplerate=RATE,
+            channels=1,
+            dtype="int16",
+            callback=lambda data, *_: self.chunks.append(bytes(data)),
         )
-        self.stream.start()
+        stream.start()
+        self.stream = stream  # only once it runs: a set stream means "recording"
         beep(880)
         log.info("recording")
 
@@ -414,7 +426,9 @@ class Speaker:
             first_ms = None
             block = self.tts.sample_rate // 10  # write 0.1 s at a time so a stop takes effect quickly
             with (
-                sd.OutputStream(samplerate=self.tts.sample_rate, channels=1, dtype="float32") as out,
+                sd.OutputStream(
+                    device=default_device("output"), samplerate=self.tts.sample_rate, channels=1, dtype="float32"
+                ) as out,
                 self.tts.stream(text, voice=self.voice) as audio,
             ):
                 for pcm in audio:
@@ -573,6 +587,10 @@ def main() -> None:
     speaker = Speaker(args.tts_model, args.voice)
     # Windows reports only the hotkey press, so a timer watches for its release.
     user32.SetTimer(None, 0, 25, None)
+    msg = wt.MSG()
+    # Drop hotkey presses made while loading: the key is long released, so they would start a recording nobody expects.
+    while user32.PeekMessageW(ctypes.byref(msg), None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE):
+        pass
     log.info(
         "ready: hold %s to dictate, or tap it to start and stop; %s saves a correction; %s reads the selection",
         args.hotkey,
@@ -581,7 +599,6 @@ def main() -> None:
     )
     mods, vk = parse_hotkey(args.hotkey)
     pressed_at = None  # set while the press that started a recording is still held
-    msg = wt.MSG()
     while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
         try:
             if msg.message == WM_HOTKEY and msg.wParam == CORRECT:
@@ -611,6 +628,7 @@ def main() -> None:
             else:
                 user32.DispatchMessageW(ctypes.byref(msg))
         except Exception:
+            dictation.failed_at = time.monotonic()
             log.exception("hotkey handling failed")
 
 
