@@ -72,25 +72,6 @@ wheels = [
 ]
 
 [[package]]
-name = "co-hear"
-version = "0.1.0"
-source = { virtual = "." }
-dependencies = [
-    { name = "numpy" },
-    { name = "sounddevice" },
-    { name = "transcribe-cpp", extra = ["cu12"] },
-    { name = "transcribe-cpp-native-cu12" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "numpy", specifier = ">=2.3" },
-    { name = "sounddevice", specifier = ">=0.5.6" },
-    { name = "transcribe-cpp", extras = ["cu12"], specifier = "==0.6.0" },
-    { name = "transcribe-cpp-native-cu12", url = "https://github.com/handy-computer/transcribe.cpp/releases/download/v0.6.0/transcribe_cpp_native_cu12-0.6.0-py3-none-win_amd64.whl" },
-]
-
-[[package]]
 name = "numpy"
 version = "2.5.5"
 source = { registry = "https://pypi.org/simple" }
@@ -255,4 +236,23 @@ wheels = [
 requires-dist = [
     { name = "nvidia-cublas-cu12", specifier = ">=12.1" },
     { name = "nvidia-cuda-runtime-cu12", specifier = ">=12.1" },
+]
+
+[[package]]
+name = "verbatype"
+version = "0.1.0"
+source = { virtual = "." }
+dependencies = [
+    { name = "numpy" },
+    { name = "sounddevice" },
+    { name = "transcribe-cpp", extra = ["cu12"] },
+    { name = "transcribe-cpp-native-cu12" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "numpy", specifier = ">=2.3" },
+    { name = "sounddevice", specifier = ">=0.5.6" },
+    { name = "transcribe-cpp", extras = ["cu12"], specifier = "==0.6.0" },
+    { name = "transcribe-cpp-native-cu12", url = "https://github.com/handy-computer/transcribe.cpp/releases/download/v0.6.0/transcribe_cpp_native_cu12-0.6.0-py3-none-win_amd64.whl" },
 ]

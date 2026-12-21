@@ -404,8 +404,9 @@ def main() -> None:
     mods, vk = parse_hotkey(args.hotkey)
     # Registering first also keeps a second copy from starting: the hotkey is already taken.
     if not user32.RegisterHotKey(None, 1, mods, vk):
-        log.error("could not register %s: %s", args.hotkey, ctypes.WinError(ctypes.get_last_error()))
-        raise SystemExit(1)
+        error = f"could not register {args.hotkey}: {ctypes.WinError(ctypes.get_last_error())}"
+        log.error(error)
+        raise SystemExit(error)  # also printed when run from a console; exit code 1
     # Measure the screen in physical pixels.
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
     glow = Glow()
