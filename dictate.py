@@ -15,7 +15,7 @@ transcribing (indigo), speaking (teal) and when a correction was saved (green),
 alongside the beeps.
 
 Usage: dictate.py [--hotkey ctrl+space] [--correct-hotkey ctrl+alt+c] [--speak-hotkey ctrl+alt+space]
-                  [--voice Easton] [--model models/<file>.gguf] [--tts-model hf://<repo>] [--language en]
+                  [--voice Easton] [--model models/<file>.gguf] [--tts-model models/<folder>] [--language en]
 """
 
 import argparse
@@ -38,6 +38,7 @@ import transcribe_cpp as tc
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
+VOICES = ROOT / "models" / "phonon-voices"  # local voice catalog, so loading never needs the network
 RATE = 16000
 NO_SPEECH = "[no speech detected]"
 GLOW_COLORS = {
@@ -371,13 +372,13 @@ class Dictation:
 
 
 class Speaker:
-    def __init__(self, model: str, voice: str):
+    def __init__(self, model: Path, voice: str):
         t = time.perf_counter()
         ptts.set_num_threads(TTS_THREADS)
-        self.tts = ptts.TTS(model, lang="en", quant="q8")
+        self.tts = ptts.TTS(str(model), lang="en", quant="q8", voice_catalog=VOICES)
         self.voice = voice
         self.tts.synth("Ready.", voice=voice)  # warm-up; also downloads the voice on first use
-        log.info("loaded %s with voice %s in %.0f ms", model, voice, (time.perf_counter() - t) * 1000)
+        log.info("loaded %s with voice %s in %.0f ms", model.name, voice, (time.perf_counter() - t) * 1000)
         self.thread: threading.Thread | None = None
         self.cancel = threading.Event()
         self.failed_at = 0.0
@@ -540,7 +541,7 @@ def main() -> None:
     parser.add_argument("--speak-hotkey", default="ctrl+alt+space")
     parser.add_argument("--voice", default="Easton", help="a Phonon voice name, e.g. Easton, Zoey, Reuben")
     parser.add_argument("--model", type=Path, default=ROOT / "models" / "cohere-transcribe-2.0-Q8_0.gguf")
-    parser.add_argument("--tts-model", default="hf://gradium/phonon-13.3m-en")
+    parser.add_argument("--tts-model", type=Path, default=ROOT / "models" / "phonon-13.3m-en")
     parser.add_argument("--language", default="en")
     args = parser.parse_args()
 

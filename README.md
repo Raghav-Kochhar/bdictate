@@ -23,7 +23,8 @@ It runs [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcrib
 - An NVIDIA GPU with about 2.5 GB of free VRAM and a current driver. The CUDA 12 libraries themselves are installed by `uv sync`.
 - A microphone set as the default Windows input device
 - [uv](https://docs.astral.sh/uv/), which also installs Python 3.14
-- About 3.7 GB of disk: 2.35 GB for the model and 1.3 GB for the Python environment
+- About 3.8 GB of disk: 2.35 GB for the speech-to-text model, 64 MB for the text-to-speech model and voices, and 1.3 GB for the Python environment
+- A Hugging Face account that has accepted the terms on the [Phonon 13M page](https://huggingface.co/gradium/phonon-13.3m-en), for its download
 
 ## Setup
 
@@ -32,6 +33,9 @@ git clone https://github.com/Raghav-Kochhar/verbatype.git
 cd verbatype
 uv sync
 uvx --from huggingface_hub hf download handy-computer/cohere-transcribe-2.0-gguf cohere-transcribe-2.0-Q8_0.gguf --local-dir models
+uvx --from huggingface_hub hf auth login
+uvx --from huggingface_hub hf download gradium/phonon-13.3m-en config.json tokenizer.json model.q8.gguf default-voice.safetensors --local-dir models/phonon-13.3m-en
+uvx --from huggingface_hub hf download gradium/phonon-voices --include voices.jsonl --include "voices/*" --local-dir models/phonon-voices
 uv run dictate.py
 ```
 
@@ -41,13 +45,13 @@ Options:
 
 ```
 dictate.py [--hotkey ctrl+space] [--correct-hotkey ctrl+alt+c] [--speak-hotkey ctrl+alt+space] [--voice Easton]
-           [--model models/<file>.gguf] [--tts-model hf://gradium/phonon-13.3m-en] [--language en]
+           [--model models/<file>.gguf] [--tts-model models/phonon-13.3m-en] [--language en]
 ```
 
 - `--hotkey`: any of `ctrl`, `alt`, `shift`, `win` joined by `+` with one key: a letter, a digit, `space`, `enter`, `tab`, `pause`, `scrolllock` or `f1` to `f24`. Example: `ctrl+alt+d`. While the service runs, no other program receives this combination, so Ctrl+Space stops working as "trigger suggestion" in editors such as VS Code.
 - `--correct-hotkey`, `--speak-hotkey`: the correction and read-aloud hotkeys, in the same format.
 - `--voice`: a Phonon voice name, such as `Easton` or `Zoey` (US) or `Reuben` or `Freya` (UK). The [voice catalog](https://huggingface.co/gradium/phonon-voices) lists them all.
-- `--tts-model`: the Phonon model. The default, Phonon 13M, is licensed for non-commercial use only (CC-BY-NC). For commercial use, pass `hf://gradium/phonon-31m-en` (Apache-2.0), which is rated slightly lower by Gradium and is about 2.7 times slower here.
+- `--tts-model`: folder of the Phonon model. The default, Phonon 13M, is licensed for non-commercial use only (CC-BY-NC). For commercial use, download [Phonon 31M](https://huggingface.co/gradium/phonon-31m-en) (Apache-2.0, no sign-in needed) the same way into `models/phonon-31m-en` and pass that folder; Gradium rates it slightly lower and it is about 2.7 times slower here.
 - `--model`: path to the GGUF file. Default: `models/cohere-transcribe-2.0-Q8_0.gguf`.
 - `--language`: one of the model's 14 language codes: `ar`, `de`, `el`, `en`, `es`, `fr`, `it`, `ja`, `ko`, `nl`, `pl`, `pt`, `vi`, `zh`.
 
@@ -88,7 +92,7 @@ To uninstall, remove the task and delete the folder. The folder contains your re
 {"id": "20261220-170610-976", "audio": "20261220-170610-976.wav", "text": "the corrected text", "original": "the model's text", "corrected": "2026-12-20T17:08:02.114"}
 ```
 
-- Nothing is uploaded. Besides the setup commands, the only download is the Phonon model and voice (about 25 MB), which ptts fetches from Hugging Face on first start. Text you have read aloud is not saved.
+- Nothing is uploaded, and nothing is downloaded after setup: both models and the voices load from `models/`, so the service also starts without a network. Text you have read aloud is not saved.
 - Nothing is deleted either. `data/` grows until you clean it, and it holds everything you dictated, including anything private you said aloud. It is in `.gitignore`; keep it out of any fork you publish.
 - `dictate.log` gets one line per dictation (length and timing, not the text) and any errors.
 - The audio is saved before transcription and the transcript before the paste, so a failure in a later step does not lose the earlier ones.
