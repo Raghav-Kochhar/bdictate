@@ -1,0 +1,24 @@
+[project]
+name = "co-hear"
+version = "0.1.0"
+description = "Hotkey dictation: record, transcribe verbatim with Cohere Transcribe 2 on CUDA, paste, and keep audio + text"
+requires-python = ">=3.14"
+dependencies = [
+    "numpy>=2.3",
+    "sounddevice>=0.5.6",
+    "transcribe-cpp[cu12]==0.6.0",
+    "transcribe-cpp-native-cu12==0.6.0",
+]
+
+[tool.uv]
+package = false
+required-environments = ["sys_platform == 'win32' and platform_machine == 'AMD64'"]
+# transcribe-cpp always requires its CPU/Vulkan build; the CUDA build replaces it, so never install it.
+override-dependencies = ["transcribe-cpp-native; sys_platform == 'never'"]
+
+# The CUDA native build is only published as a GitHub release asset, not on PyPI.
+[tool.uv.sources]
+transcribe-cpp-native-cu12 = { url = "https://github.com/handy-computer/transcribe.cpp/releases/download/v0.6.0/transcribe_cpp_native_cu12-0.6.0-py3-none-win_amd64.whl" }
+
+[tool.ruff]
+line-length = 120
