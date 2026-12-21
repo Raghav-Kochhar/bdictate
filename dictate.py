@@ -1,15 +1,17 @@
-"""Hotkey dictation with Cohere Transcribe 2 on CUDA.
+"""Hotkey dictation with Cohere Transcribe 2 on CUDA, and reading selected text aloud with Phonon.
 
 Hold the hotkey to record until you let go, or tap it to start and tap again
-to stop. The verbatim
-transcript is put on the clipboard and pasted into the focused window with
-Ctrl+V; a recording with no speech pastes NO_SPEECH instead. A thin glow around
-the screen edges shows when it is recording (rose) and transcribing (indigo),
-alongside the beeps.
+to stop. The verbatim transcript is put on the clipboard and pasted into the
+focused window with Ctrl+V; a recording with no speech pastes NO_SPEECH instead.
 Every dictation is kept as data/<id>.wav plus one line in
 data/transcripts.jsonl, for fine-tuning later.
 
-Usage: dictate.py [--hotkey ctrl+space] [--model models/<file>.gguf] [--language en]
+Press the speak hotkey to read the selected text aloud, and press it again to
+stop. A thin glow around the screen edges shows when it is recording (rose),
+transcribing (indigo) and speaking (teal), alongside the beeps.
+
+Usage: dictate.py [--hotkey ctrl+space] [--speak-hotkey ctrl+alt+space] [--voice Easton]
+                  [--model models/<file>.gguf] [--tts-model hf://<repo>] [--language en]
 """
 
 import argparse
@@ -26,6 +28,7 @@ from datetime import datetime
 from pathlib import Path
 
 import numpy as np
+import ptts
 import sounddevice as sd
 import transcribe_cpp as tc
 
@@ -33,10 +36,16 @@ ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
 RATE = 16000
 NO_SPEECH = "[no speech detected]"
-GLOW_COLORS = {"recording": (244, 63, 94), "transcribing": (99, 102, 241), "failed": (120, 113, 108)}
+GLOW_COLORS = {
+    "recording": (244, 63, 94),
+    "transcribing": (99, 102, 241),
+    "speaking": (20, 184, 166),
+    "failed": (120, 113, 108),
+}
 GLOW_WIDTH = 10  # pixels at 100% display scaling
 MAX_RECORDING_SECONDS = 600  # a tap-started recording that was forgotten stops itself
 HOLD_SECONDS = 0.4  # held at least this long: stop on release; a shorter tap keeps recording until the next press
+TTS_THREADS = 4  # Phonon's default of one thread per core is slower for a single stream
 log = logging.getLogger("dictate")
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -48,6 +57,9 @@ kernel32.GlobalLock.argtypes = [wt.HGLOBAL]
 kernel32.GlobalUnlock.argtypes = [wt.HGLOBAL]
 user32.SetClipboardData.restype = wt.HANDLE
 user32.SetClipboardData.argtypes = [wt.UINT, wt.HANDLE]
+user32.GetClipboardData.restype = wt.HANDLE
+user32.GetClipboardData.argtypes = [wt.UINT]
+user32.GetClipboardSequenceNumber.restype = wt.DWORD
 user32.OpenClipboard.argtypes = [wt.HWND]
 user32.CreateWindowExW.restype = wt.HWND
 user32.CreateWindowExW.argtypes = [
@@ -103,9 +115,10 @@ NAMED_KEYS = {
     **{f"f{i}": 0x6F + i for i in range(1, 25)},
 }
 WM_HOTKEY, WM_TIMER = 0x0312, 0x0113
-VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, VK_V = 0x11, 0x10, 0x12, 0x5B, 0x5C, 0x56
+DICTATE, SPEAK = 1, 2  # hotkey ids
+VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, VK_V, VK_INSERT = 0x11, 0x10, 0x12, 0x5B, 0x5C, 0x56, 0x2D
 CF_UNICODETEXT, GMEM_MOVEABLE = 13, 0x2
-INPUT_KEYBOARD, KEYEVENTF_KEYUP = 1, 0x2
+INPUT_KEYBOARD, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP = 1, 0x1, 0x2
 
 
 def parse_hotkey(spec: str) -> tuple[int, int]:
@@ -151,15 +164,32 @@ class INPUT(ctypes.Structure):
     _fields_ = [("type", wt.DWORD), ("u", _U)]
 
 
+def open_clipboard() -> None:
+    for _ in range(20):  # another app may hold the clipboard for a moment
+        if user32.OpenClipboard(None):
+            return
+        time.sleep(0.025)
+    raise OSError("could not open the clipboard")
+
+
+def get_clipboard() -> str | None:
+    open_clipboard()
+    try:
+        handle = user32.GetClipboardData(CF_UNICODETEXT)
+        if not handle:
+            return None
+        try:
+            return ctypes.wstring_at(kernel32.GlobalLock(handle))
+        finally:
+            kernel32.GlobalUnlock(handle)
+    finally:
+        user32.CloseClipboard()
+
+
 def set_clipboard(text: str) -> None:
     data = ctypes.create_unicode_buffer(text)
     size = ctypes.sizeof(data)
-    for _ in range(20):  # another app may hold the clipboard for a moment
-        if user32.OpenClipboard(None):
-            break
-        time.sleep(0.025)
-    else:
-        raise OSError("could not open the clipboard")
+    open_clipboard()
     try:
         user32.EmptyClipboard()
         handle = kernel32.GlobalAlloc(GMEM_MOVEABLE, size)
@@ -171,17 +201,39 @@ def set_clipboard(text: str) -> None:
         user32.CloseClipboard()
 
 
-def paste() -> None:
+def press_ctrl(vk: int, flags: int = 0) -> None:
+    """Send Ctrl+<vk> to the focused window."""
     # The hotkey's own modifiers may still be held; Ctrl+V with Alt held is a different shortcut.
     deadline = time.monotonic() + 2
     while time.monotonic() < deadline and any(
-        user32.GetAsyncKeyState(vk) & 0x8000 for vk in (VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN)
+        user32.GetAsyncKeyState(k) & 0x8000 for k in (VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN)
     ):
         time.sleep(0.01)
-    keys = [(VK_CONTROL, 0), (VK_V, 0), (VK_V, KEYEVENTF_KEYUP), (VK_CONTROL, KEYEVENTF_KEYUP)]
-    inputs = (INPUT * len(keys))(*(INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=vk, dwFlags=fl)) for vk, fl in keys))
+    keys = [(VK_CONTROL, 0), (vk, flags), (vk, flags | KEYEVENTF_KEYUP), (VK_CONTROL, KEYEVENTF_KEYUP)]
+    inputs = (INPUT * len(keys))(*(INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=k, dwFlags=f)) for k, f in keys))
     if user32.SendInput(len(keys), inputs, ctypes.sizeof(INPUT)) != len(keys):
         raise ctypes.WinError(ctypes.get_last_error())
+
+
+def paste() -> None:
+    press_ctrl(VK_V)
+
+
+def copy_selection() -> str:
+    """Copy the focused window's selection and return it, then put the previous clipboard text back."""
+    before = get_clipboard()
+    seq = user32.GetClipboardSequenceNumber()
+    # Ctrl+Insert rather than Ctrl+C: in a terminal with nothing selected, Ctrl+C would interrupt the running command.
+    press_ctrl(VK_INSERT, KEYEVENTF_EXTENDEDKEY)
+    deadline = time.monotonic() + 0.5
+    while user32.GetClipboardSequenceNumber() == seq:  # unchanged: nothing was selected
+        if time.monotonic() > deadline:
+            return ""
+        time.sleep(0.01)
+    text = get_clipboard() or ""
+    if before is not None:
+        set_clipboard(before)
+    return text
 
 
 def beep(freq: int) -> None:
@@ -284,6 +336,62 @@ class Dictation:
         paste()
 
 
+class Speaker:
+    def __init__(self, model: str, voice: str):
+        t = time.perf_counter()
+        ptts.set_num_threads(TTS_THREADS)
+        self.tts = ptts.TTS(model, lang="en", quant="q8")
+        self.voice = voice
+        self.tts.synth("Ready.", voice=voice)  # warm-up; also downloads the voice on first use
+        log.info("loaded %s with voice %s in %.0f ms", model, voice, (time.perf_counter() - t) * 1000)
+        self.thread: threading.Thread | None = None
+        self.cancel = threading.Event()
+        self.failed_at = 0.0
+
+    @property
+    def active(self) -> bool:
+        return self.thread is not None and self.thread.is_alive()
+
+    def toggle(self) -> None:
+        if self.active:
+            self.stop()
+            return
+        self.cancel.clear()
+        self.thread = threading.Thread(target=self._speak, daemon=True)
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.cancel.set()
+
+    def _speak(self) -> None:
+        try:
+            text = copy_selection().strip()
+            if not text:
+                log.info("speak: nothing selected")
+                self.failed_at = time.monotonic()
+                return
+            t = time.perf_counter()
+            first_ms = None
+            block = self.tts.sample_rate // 10  # write 0.1 s at a time so a stop takes effect quickly
+            with (
+                sd.OutputStream(samplerate=self.tts.sample_rate, channels=1, dtype="float32") as out,
+                self.tts.stream(text, voice=self.voice) as audio,
+            ):
+                for pcm in audio:
+                    if first_ms is None:
+                        first_ms = (time.perf_counter() - t) * 1000
+                    for i in range(0, len(pcm), block):
+                        if self.cancel.is_set():
+                            out.abort()  # drop the buffered audio instead of playing it out
+                            log.info("speak: stopped after %d chars", len(text))
+                            return
+                        out.write(pcm[i : i + block])
+            log.info("spoke %d chars, first audio after %.0f ms", len(text), first_ms or 0)
+        except Exception:
+            self.failed_at = time.monotonic()
+            log.exception("speaking failed")
+
+
 class Glow:
     """A soft coloured glow along the edges of the primary screen, fading inward.
 
@@ -377,12 +485,14 @@ class Glow:
         user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE)
 
 
-def current_state(d: Dictation) -> str | None:
+def current_state(d: Dictation, s: Speaker) -> str | None:
     if d.stream is not None:
         return "recording"
     if d.jobs.unfinished_tasks:
         return "transcribing"
-    if time.monotonic() - d.failed_at < 3:
+    if s.active and not s.cancel.is_set():
+        return "speaking"
+    if time.monotonic() - max(d.failed_at, s.failed_at) < 3:
         return "failed"
     return None
 
@@ -390,7 +500,10 @@ def current_state(d: Dictation) -> str | None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--hotkey", default="ctrl+space")
+    parser.add_argument("--speak-hotkey", default="ctrl+alt+space")
+    parser.add_argument("--voice", default="Easton", help="a Phonon voice name, e.g. Easton, Zoey, Reuben")
     parser.add_argument("--model", type=Path, default=ROOT / "models" / "cohere-transcribe-2.0-Q8_0.gguf")
+    parser.add_argument("--tts-model", default="hf://gradium/phonon-13.3m-en")
     parser.add_argument("--language", default="en")
     args = parser.parse_args()
 
@@ -403,23 +516,31 @@ def main() -> None:
     )
     mods, vk = parse_hotkey(args.hotkey)
     # Registering first also keeps a second copy from starting: the hotkey is already taken.
-    if not user32.RegisterHotKey(None, 1, mods, vk):
-        error = f"could not register {args.hotkey}: {ctypes.WinError(ctypes.get_last_error())}"
-        log.error(error)
-        raise SystemExit(error)  # also printed when run from a console; exit code 1
+    for hotkey_id, spec in ((DICTATE, args.hotkey), (SPEAK, args.speak_hotkey)):
+        if not user32.RegisterHotKey(None, hotkey_id, *parse_hotkey(spec)):
+            error = f"could not register {spec}: {ctypes.WinError(ctypes.get_last_error())}"
+            log.error(error)
+            raise SystemExit(error)  # also printed when run from a console; exit code 1
     # Measure the screen in physical pixels.
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
     glow = Glow()
     dictation = Dictation(args.model, args.language)
+    speaker = Speaker(args.tts_model, args.voice)
     # Windows reports only the hotkey press, so a timer watches for its release.
     user32.SetTimer(None, 0, 25, None)
-    log.info("ready: hold %s to dictate, or tap it to start and stop", args.hotkey)
+    log.info(
+        "ready: hold %s to dictate, or tap it to start and stop; %s reads the selection", args.hotkey, args.speak_hotkey
+    )
     pressed_at = None  # set while the press that started a recording is still held
     msg = wt.MSG()
     while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
         try:
-            if msg.message == WM_HOTKEY:
+            if msg.message == WM_HOTKEY and msg.wParam == SPEAK:
                 if dictation.stream is None:
+                    speaker.toggle()
+            elif msg.message == WM_HOTKEY:
+                if dictation.stream is None:
+                    speaker.stop()  # its audio would be recorded
                     dictation.start()
                     pressed_at = time.monotonic()
                 else:
@@ -435,7 +556,7 @@ def main() -> None:
                     log.info("stopping after %d s", MAX_RECORDING_SECONDS)
                     dictation.stop()
                     pressed_at = None
-                glow.show(current_state(dictation))
+                glow.show(current_state(dictation, speaker))
             else:
                 user32.DispatchMessageW(ctypes.byref(msg))
         except Exception:

@@ -1,10 +1,11 @@
 [project]
 name = "verbatype"
 version = "0.1.0"
-description = "Hotkey dictation for Windows: record, transcribe unedited with Cohere Transcribe 2 on CUDA, paste, and keep audio and text"
+description = "Hotkey dictation for Windows: record, transcribe unedited with Cohere Transcribe 2 on CUDA, paste, and keep audio and text; and read selected text aloud with Phonon"
 requires-python = ">=3.14"
 dependencies = [
     "numpy>=2.3",
+    "ptts==0.10.0",
     "sounddevice>=0.5.6",
     "transcribe-cpp[cu12]==0.6.0",
     "transcribe-cpp-native-cu12==0.6.0",

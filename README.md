@@ -1,10 +1,10 @@
 # Verbatype
 
-Hotkey dictation for Windows that pastes the speech model's transcript unedited. Hold or tap Ctrl+Space, speak, and the text is pasted into the window that has focus. There is no clean-up, rewriting or LLM step, so fillers and repetitions stay in.
+Hotkey dictation for Windows that pastes the speech model's transcript unedited. Hold or tap Ctrl+Space, speak, and the text is pasted into the window that has focus. There is no clean-up, rewriting or LLM step, so fillers and repetitions stay in. It can also read selected text aloud: select it and press Ctrl+Alt+Space.
 
 Everything runs on your own NVIDIA GPU. Every recording and its transcript are kept in a local folder, so you can fine-tune the model on your own voice later.
 
-It runs [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (the full model, as a [Q8_0 GGUF file](https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf)) through [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) 0.6.0 on CUDA. Verbatype is an independent project and is not affiliated with Cohere.
+It runs [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (the full model, as a [Q8_0 GGUF file](https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf)) through [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) 0.6.0 on CUDA. Text-to-speech uses [Phonon 13M](https://huggingface.co/gradium/phonon-13.3m-en) through the [ptts](https://pypi.org/project/ptts/) package, on the CPU. Verbatype is an independent project and is not affiliated with Cohere or Gradium.
 
 ## Use
 
@@ -13,6 +13,8 @@ It runs [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcrib
 - The transcript is copied to the clipboard and pasted with Ctrl+V. This replaces whatever was on the clipboard.
 - If the model returns no text, `[no speech detected]` is pasted.
 - A recording stops by itself after 10 minutes.
+- **Read aloud:** select text and press Ctrl+Alt+Space; press it again to stop. The glow is teal while it speaks, and grey for 3 s if nothing was selected. Speech starts about 20 to 50 ms after the text is copied. Starting a dictation also stops it.
+- The selection is copied with Ctrl+Insert, not Ctrl+C, so pressing it in a terminal with nothing selected does not interrupt the running command. The previous clipboard text is put back afterwards; if the clipboard held something other than text, such as an image, the selected text replaces it.
 
 ## Requirements
 
@@ -37,10 +39,14 @@ The console stays empty unless startup fails. Loading takes 2 to 4 s; the servic
 Options:
 
 ```
-dictate.py [--hotkey ctrl+space] [--model models/<file>.gguf] [--language en]
+dictate.py [--hotkey ctrl+space] [--speak-hotkey ctrl+alt+space] [--voice Easton]
+           [--model models/<file>.gguf] [--tts-model hf://gradium/phonon-13.3m-en] [--language en]
 ```
 
 - `--hotkey`: any of `ctrl`, `alt`, `shift`, `win` joined by `+` with one key: a letter, a digit, `space`, `enter`, `tab`, `pause`, `scrolllock` or `f1` to `f24`. Example: `ctrl+alt+d`. While the service runs, no other program receives this combination, so Ctrl+Space stops working as "trigger suggestion" in editors such as VS Code.
+- `--speak-hotkey`: the read-aloud hotkey, in the same format.
+- `--voice`: a Phonon voice name, such as `Easton` or `Zoey` (US) or `Reuben` or `Freya` (UK). The [voice catalog](https://huggingface.co/gradium/phonon-voices) lists them all.
+- `--tts-model`: the Phonon model. The default, Phonon 13M, is licensed for non-commercial use only (CC-BY-NC). For commercial use, pass `hf://gradium/phonon-31m-en` (Apache-2.0), which is rated slightly lower by Gradium and is about 2.7 times slower here.
 - `--model`: path to the GGUF file. Default: `models/cohere-transcribe-2.0-Q8_0.gguf`.
 - `--language`: one of the model's 14 language codes: `ar`, `de`, `el`, `en`, `es`, `fr`, `it`, `ja`, `ko`, `nl`, `pl`, `pt`, `vi`, `zh`.
 
@@ -75,7 +81,7 @@ To uninstall, remove the task and delete the folder. The folder contains your re
 {"id": "20261220-170610-976", "created": "2026-12-20T17:06:10.976", "audio": "20261220-170610-976.wav", "audio_s": 2.794, "text": "...", "model": "cohere-transcribe-2.0-Q8_0.gguf", "language": "en", "inference_ms": 81}
 ```
 
-- Nothing is uploaded: `dictate.py` makes no network calls. The only downloads are the two setup commands.
+- Nothing is uploaded. Besides the setup commands, the only download is the Phonon model and voice (about 25 MB), which ptts fetches from Hugging Face on first start. Text you have read aloud is not saved.
 - Nothing is deleted either. `data/` grows until you clean it, and it holds everything you dictated, including anything private you said aloud. It is in `.gitignore`; keep it out of any fork you publish.
 - `dictate.log` gets one line per dictation (length and timing, not the text) and any errors.
 - The audio is saved before transcription and the transcript before the paste, so a failure in a later step does not lose the earlier ones.
@@ -92,6 +98,7 @@ Measured on an RTX 3060 Laptop GPU (6 GB).
 | 68 s | about 1.05 s |
 
 - These are the times from 18 real dictations, each made after the GPU had been idle for a few seconds. An idle GPU drops to a low-power state, which adds about 275 ms. Without that, a 3 s recording takes about 70 ms.
+- Read-aloud runs on the CPU (4 threads) and does not use the GPU. Speech starts 16 to 54 ms after the text is copied and is generated about 15 times faster than real time, so it never waits on itself.
 - While idle, the service holds about 2.4 GB of VRAM, 32 MB of RAM and about 0.5% of one CPU core.
 - Q8_0 is the default because the 4-bit files were never faster on this GPU and changed up to 24% of the words. CUDA was faster than Vulkan and CPU for every file tested.
 
@@ -102,7 +109,8 @@ Measured on an RTX 3060 Laptop GPU (6 GB).
 - **Admin windows:** Windows does not let a normal program paste into a window that runs as administrator. The text stays on the clipboard; press Ctrl+V yourself.
 - **Screens:** the glow is drawn on the primary screen only.
 - **Long recordings:** the model splits audio longer than 35 s at quiet points internally.
-- **GPU only:** there is no CPU or non-NVIDIA fallback.
+- **GPU only:** there is no CPU or non-NVIDIA fallback for dictation.
+- **Read-aloud:** an app that does not copy on Ctrl+Insert gets the grey glow. Phonon reads long text sentence by sentence, so intonation does not carry across sentences.
 
 ## Troubleshooting
 
@@ -112,4 +120,4 @@ Measured on an RTX 3060 Laptop GPU (6 GB).
 
 ## License
 
-The code is MIT licensed; see [LICENSE](LICENSE). The model weights are not included. Cohere publishes them under Apache-2.0; see the [model page](https://huggingface.co/CohereLabs/cohere-transcribe-2.0).
+The code is MIT licensed; see [LICENSE](LICENSE). The model weights are not included. Cohere publishes them under Apache-2.0; see the [model page](https://huggingface.co/CohereLabs/cohere-transcribe-2.0). Phonon 13M is CC-BY-NC (non-commercial use only); Phonon 31M and the voice catalog are Apache-2.0.
