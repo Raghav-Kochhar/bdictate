@@ -111,7 +111,7 @@ Measured on an RTX 3060 Laptop GPU (6 GB).
 
 - These are the times from 18 real dictations, each made after the GPU had been idle for a few seconds. An idle GPU drops to a low-power state, which adds about 275 ms. Without that, a 3 s recording takes about 70 ms.
 - Read-aloud runs on the CPU (4 threads) and does not use the GPU. Speech starts 16 to 54 ms after the text is copied and is generated about 15 times faster than real time, so it never waits on itself.
-- While idle, the service holds about 2.4 GB of VRAM, 32 MB of RAM and about 0.5% of one CPU core.
+- While idle, the service holds about 2.4 GB of VRAM and uses about 0.5% of one CPU core. Windows keeps about 10 to 30 MB of it in RAM but counts about 3.5 GB as committed memory.
 - Q8_0 is the default because the 4-bit files were never faster on this GPU and changed up to 24% of the words. CUDA was faster than Vulkan and CPU for every file tested.
 
 ## Limits

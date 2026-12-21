@@ -394,7 +394,7 @@ class Speaker:
         ptts.set_num_threads(TTS_THREADS)
         self.tts = ptts.TTS(str(model), lang="en", quant="q8", voice_catalog=VOICES)
         self.voice = voice
-        self.tts.synth("Ready.", voice=voice)  # warm-up; also downloads the voice on first use
+        self.tts.synth("Ready.", voice=voice)  # warm-up; also loads the voice
         log.info("loaded %s with voice %s in %.0f ms", model.name, voice, (time.perf_counter() - t) * 1000)
         self.thread: threading.Thread | None = None
         self.cancel = threading.Event()
