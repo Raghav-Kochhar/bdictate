@@ -133,13 +133,13 @@ def parse_hotkey(spec: str) -> tuple[int, int]:
     *mods, key = spec.lower().split("+")
     unknown = [m for m in mods if m not in MODIFIERS]
     if unknown:
-        raise SystemExit(f"unknown modifier(s) {unknown} in --hotkey {spec!r}; use {sorted(MODIFIERS)}")
+        raise ValueError(f"unknown modifier(s) {unknown}; use {sorted(MODIFIERS)}")
     if key in NAMED_KEYS:
         vk = NAMED_KEYS[key]
-    elif len(key) == 1 and key.isalnum():
+    elif len(key) == 1 and key.isascii() and key.isalnum():
         vk = ord(key.upper())
     else:
-        raise SystemExit(f"unknown key {key!r} in --hotkey {spec!r}")
+        raise ValueError(f"unknown key {key!r}")
     return sum(MODIFIERS[m] for m in mods) | MOD_NOREPEAT, vk
 
 
@@ -557,13 +557,15 @@ def main() -> None:
         encoding="utf-8",
         format="%(asctime)s %(levelname)s %(message)s",
     )
-    mods, vk = parse_hotkey(args.hotkey)
     # Registering first also keeps a second copy from starting: the hotkey is already taken.
     for hotkey_id, spec in ((DICTATE, args.hotkey), (SPEAK, args.speak_hotkey), (CORRECT, args.correct_hotkey)):
-        if not user32.RegisterHotKey(None, hotkey_id, *parse_hotkey(spec)):
-            error = f"could not register {spec}: {ctypes.WinError(ctypes.get_last_error())}"
+        try:
+            if not user32.RegisterHotKey(None, hotkey_id, *parse_hotkey(spec)):
+                raise ctypes.WinError(ctypes.get_last_error())
+        except (ValueError, OSError) as e:
+            error = f"could not register {spec}: {e}"
             log.error(error)
-            raise SystemExit(error)  # also printed when run from a console; exit code 1
+            raise SystemExit(error) from None  # also printed when run from a console; exit code 1
     # Measure the screen in physical pixels.
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
     glow = Glow()
@@ -577,6 +579,7 @@ def main() -> None:
         args.correct_hotkey,
         args.speak_hotkey,
     )
+    mods, vk = parse_hotkey(args.hotkey)
     pressed_at = None  # set while the press that started a recording is still held
     msg = wt.MSG()
     while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
