@@ -13,6 +13,7 @@ It runs [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcrib
 - The transcript is copied to the clipboard and pasted with Ctrl+V. This replaces whatever was on the clipboard.
 - If the model returns no text, `[no speech detected]` is pasted.
 - A recording stops by itself after 10 minutes.
+- **Correct a transcript:** fix the latest pasted transcript in place, select it and press Ctrl+Alt+C. It is saved to `data/corrections.jsonl` as the correction of your latest dictation; a beep and a green glow confirm it. Selecting the unchanged transcript and pressing it marks it as checked and correct. Correct before you dictate again: the hotkey always applies to the latest dictation.
 - **Read aloud:** select text and press Ctrl+Alt+Space; press it again to stop. The glow is teal while it speaks, and grey for 3 s if nothing was selected. Speech starts about 20 to 50 ms after the text is copied. Starting a dictation also stops it.
 - The selection is copied with Ctrl+Insert, not Ctrl+C, so pressing it in a terminal with nothing selected does not interrupt the running command. The previous clipboard text is put back afterwards; if the clipboard held something other than text, such as an image, the selected text replaces it.
 
@@ -39,12 +40,12 @@ The console stays empty unless startup fails. Loading takes 2 to 4 s; the servic
 Options:
 
 ```
-dictate.py [--hotkey ctrl+space] [--speak-hotkey ctrl+alt+space] [--voice Easton]
+dictate.py [--hotkey ctrl+space] [--correct-hotkey ctrl+alt+c] [--speak-hotkey ctrl+alt+space] [--voice Easton]
            [--model models/<file>.gguf] [--tts-model hf://gradium/phonon-13.3m-en] [--language en]
 ```
 
 - `--hotkey`: any of `ctrl`, `alt`, `shift`, `win` joined by `+` with one key: a letter, a digit, `space`, `enter`, `tab`, `pause`, `scrolllock` or `f1` to `f24`. Example: `ctrl+alt+d`. While the service runs, no other program receives this combination, so Ctrl+Space stops working as "trigger suggestion" in editors such as VS Code.
-- `--speak-hotkey`: the read-aloud hotkey, in the same format.
+- `--correct-hotkey`, `--speak-hotkey`: the correction and read-aloud hotkeys, in the same format.
 - `--voice`: a Phonon voice name, such as `Easton` or `Zoey` (US) or `Reuben` or `Freya` (UK). The [voice catalog](https://huggingface.co/gradium/phonon-voices) lists them all.
 - `--tts-model`: the Phonon model. The default, Phonon 13M, is licensed for non-commercial use only (CC-BY-NC). For commercial use, pass `hf://gradium/phonon-31m-en` (Apache-2.0), which is rated slightly lower by Gradium and is about 2.7 times slower here.
 - `--model`: path to the GGUF file. Default: `models/cohere-transcribe-2.0-Q8_0.gguf`.
@@ -79,6 +80,12 @@ To uninstall, remove the task and delete the folder. The folder contains your re
 
 ```json
 {"id": "20261220-170610-976", "created": "2026-12-20T17:06:10.976", "audio": "20261220-170610-976.wav", "audio_s": 2.794, "text": "...", "model": "cohere-transcribe-2.0-Q8_0.gguf", "language": "en", "inference_ms": 81}
+```
+
+- Each correction is one line in `data/corrections.jsonl`; `transcripts.jsonl` is never edited, so it stays the model's own output. If a recording is corrected twice, the later line wins.
+
+```json
+{"id": "20261220-170610-976", "audio": "20261220-170610-976.wav", "text": "the corrected text", "original": "the model's text", "corrected": "2026-12-20T17:08:02.114"}
 ```
 
 - Nothing is uploaded. Besides the setup commands, the only download is the Phonon model and voice (about 25 MB), which ptts fetches from Hugging Face on first start. Text you have read aloud is not saved.

@@ -6,12 +6,16 @@ focused window with Ctrl+V; a recording with no speech pastes NO_SPEECH instead.
 Every dictation is kept as data/<id>.wav plus one line in
 data/transcripts.jsonl, for fine-tuning later.
 
+To correct the latest transcript, fix the pasted text in place, select it and
+press the correct hotkey: it is saved to data/corrections.jsonl.
+
 Press the speak hotkey to read the selected text aloud, and press it again to
 stop. A thin glow around the screen edges shows when it is recording (rose),
-transcribing (indigo) and speaking (teal), alongside the beeps.
+transcribing (indigo), speaking (teal) and when a correction was saved (green),
+alongside the beeps.
 
-Usage: dictate.py [--hotkey ctrl+space] [--speak-hotkey ctrl+alt+space] [--voice Easton]
-                  [--model models/<file>.gguf] [--tts-model hf://<repo>] [--language en]
+Usage: dictate.py [--hotkey ctrl+space] [--correct-hotkey ctrl+alt+c] [--speak-hotkey ctrl+alt+space]
+                  [--voice Easton] [--model models/<file>.gguf] [--tts-model hf://<repo>] [--language en]
 """
 
 import argparse
@@ -40,6 +44,7 @@ GLOW_COLORS = {
     "recording": (244, 63, 94),
     "transcribing": (99, 102, 241),
     "speaking": (20, 184, 166),
+    "saved": (34, 197, 94),
     "failed": (120, 113, 108),
 }
 GLOW_WIDTH = 10  # pixels at 100% display scaling
@@ -115,7 +120,7 @@ NAMED_KEYS = {
     **{f"f{i}": 0x6F + i for i in range(1, 25)},
 }
 WM_HOTKEY, WM_TIMER = 0x0312, 0x0113
-DICTATE, SPEAK = 1, 2  # hotkey ids
+DICTATE, SPEAK, CORRECT = 1, 2, 3  # hotkey ids
 VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, VK_V, VK_INSERT = 0x11, 0x10, 0x12, 0x5B, 0x5C, 0x56, 0x2D
 CF_UNICODETEXT, GMEM_MOVEABLE = 13, 0x2
 INPUT_KEYBOARD, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP = 1, 0x1, 0x2
@@ -259,6 +264,7 @@ class Dictation:
         self.started_at = 0.0
         self.jobs: queue.Queue[tuple[str, datetime, bytes]] = queue.Queue()
         self.failed_at = 0.0
+        self.saved_at = 0.0
         threading.Thread(target=self._worker, daemon=True).start()
 
     def start(self) -> None:
@@ -334,6 +340,34 @@ class Dictation:
         log.info("%s: %.1f s audio -> %d chars in %.0f ms", rec_id, audio_s, len(text), inference_ms)
         set_clipboard(text or NO_SPEECH)
         paste()
+
+    def correct(self) -> None:
+        threading.Thread(target=self._correct, daemon=True).start()
+
+    def _correct(self) -> None:
+        """Save the selected text as the corrected transcript of the latest dictation."""
+        try:
+            text = copy_selection().strip()
+            if not text:
+                log.info("correction: nothing selected")
+                self.failed_at = time.monotonic()
+                return
+            last = json.loads((DATA / "transcripts.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+            with (DATA / "corrections.jsonl").open("a", encoding="utf-8") as f:
+                record = {
+                    "id": last["id"],
+                    "audio": last["audio"],
+                    "text": text,
+                    "original": last["text"],
+                    "corrected": datetime.now().isoformat(timespec="milliseconds"),
+                }
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            self.saved_at = time.monotonic()
+            beep(660)
+            log.info("correction saved for %s", last["id"])
+        except Exception:
+            self.failed_at = time.monotonic()
+            log.exception("saving the correction failed")
 
 
 class Speaker:
@@ -492,6 +526,8 @@ def current_state(d: Dictation, s: Speaker) -> str | None:
         return "transcribing"
     if s.active and not s.cancel.is_set():
         return "speaking"
+    if time.monotonic() - d.saved_at < 1.5:
+        return "saved"
     if time.monotonic() - max(d.failed_at, s.failed_at) < 3:
         return "failed"
     return None
@@ -500,6 +536,7 @@ def current_state(d: Dictation, s: Speaker) -> str | None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--hotkey", default="ctrl+space")
+    parser.add_argument("--correct-hotkey", default="ctrl+alt+c")
     parser.add_argument("--speak-hotkey", default="ctrl+alt+space")
     parser.add_argument("--voice", default="Easton", help="a Phonon voice name, e.g. Easton, Zoey, Reuben")
     parser.add_argument("--model", type=Path, default=ROOT / "models" / "cohere-transcribe-2.0-Q8_0.gguf")
@@ -516,7 +553,7 @@ def main() -> None:
     )
     mods, vk = parse_hotkey(args.hotkey)
     # Registering first also keeps a second copy from starting: the hotkey is already taken.
-    for hotkey_id, spec in ((DICTATE, args.hotkey), (SPEAK, args.speak_hotkey)):
+    for hotkey_id, spec in ((DICTATE, args.hotkey), (SPEAK, args.speak_hotkey), (CORRECT, args.correct_hotkey)):
         if not user32.RegisterHotKey(None, hotkey_id, *parse_hotkey(spec)):
             error = f"could not register {spec}: {ctypes.WinError(ctypes.get_last_error())}"
             log.error(error)
@@ -529,13 +566,18 @@ def main() -> None:
     # Windows reports only the hotkey press, so a timer watches for its release.
     user32.SetTimer(None, 0, 25, None)
     log.info(
-        "ready: hold %s to dictate, or tap it to start and stop; %s reads the selection", args.hotkey, args.speak_hotkey
+        "ready: hold %s to dictate, or tap it to start and stop; %s saves a correction; %s reads the selection",
+        args.hotkey,
+        args.correct_hotkey,
+        args.speak_hotkey,
     )
     pressed_at = None  # set while the press that started a recording is still held
     msg = wt.MSG()
     while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
         try:
-            if msg.message == WM_HOTKEY and msg.wParam == SPEAK:
+            if msg.message == WM_HOTKEY and msg.wParam == CORRECT:
+                dictation.correct()
+            elif msg.message == WM_HOTKEY and msg.wParam == SPEAK:
                 if dictation.stream is None:
                     speaker.toggle()
             elif msg.message == WM_HOTKEY:
