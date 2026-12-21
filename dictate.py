@@ -288,12 +288,16 @@ class Dictation:
             samplerate=RATE,
             channels=1,
             dtype="int16",
-            callback=lambda data, *_: self.chunks.append(bytes(data)),
+            callback=self._on_audio,
         )
         stream.start()
-        self.stream = stream  # only once it runs: a set stream means "recording"
-        beep(880)
-        log.info("recording")
+        self.stream = stream  # only once it runs: a set stream means a recording is in progress
+
+    def _on_audio(self, data, *_) -> None:
+        if not self.chunks:  # signal only now: a Bluetooth headset sends its first audio about 1 s after the start
+            beep(880)
+            log.info("recording")
+        self.chunks.append(bytes(data))
 
     def stop(self) -> None:
         assert self.stream is not None
@@ -540,7 +544,7 @@ class Glow:
 
 
 def current_state(d: Dictation, s: Speaker) -> str | None:
-    if d.stream is not None:
+    if d.stream is not None and d.chunks:
         return "recording"
     if d.jobs.unfinished_tasks:
         return "transcribing"

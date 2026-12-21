@@ -9,7 +9,7 @@ It runs [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcrib
 ## Use
 
 - **Hold** Ctrl+Space for 0.4 s or longer and let go to stop, or **tap** it to start and press it again to stop.
-- A beep and a thin glow around the edges of the primary screen show the state: rose while recording, indigo while transcribing, grey for 3 s if something failed.
+- A beep and a thin glow around the edges of the primary screen show the state: rose while recording, indigo while transcribing, grey for 3 s if something failed. The start beep and the rose glow come once the microphone delivers audio, so wait for them before you speak; a Bluetooth headset takes about a second.
 - The transcript is copied to the clipboard and pasted with Ctrl+V. This replaces whatever was on the clipboard. If you dictate again before the paste, it waits until you let go of Ctrl.
 - If the model returns no text, `[no speech detected]` is pasted.
 - A recording stops by itself after 10 minutes.
