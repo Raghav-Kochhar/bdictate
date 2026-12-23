@@ -6,7 +6,7 @@ Speech to text with [Cohere Transcribe 2 Nano](https://huggingface.co/CohereLabs
 
 ## Use
 
-You need Blood 0.0.19, a CPU with AVX2, and `model.safetensors`, `tokenizer.json`, `samples.json` and `audio/` from the model page in one folder.
+You need Blood 0.0.21, a CPU with AVX2, and `model.safetensors`, `tokenizer.json`, `samples.json` and `audio/` from the model page in one folder.
 
 ```sh
 BLOOD_CPU=native blood build transcribe.main -o transcribe.exe
