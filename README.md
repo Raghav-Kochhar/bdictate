@@ -17,7 +17,7 @@ This project was called Verbatype and ran on Python and CUDA until version 0.1.0
 
 ## Build
 
-You need Windows 10 or 11 on a CPU with AVX2, [Blood](https://github.com/anomalyco/blood) 0.0.19 with what it needs to build programs (Clang and the Windows SDK), and about 2 GB of disk while building.
+You need Windows 10 or 11 on a CPU with AVX2, [Blood](https://github.com/anomalyco/blood) 0.0.21 with what it needs to build programs (Clang and the Windows SDK), and about 2 GB of disk while building.
 
 ```powershell
 git clone https://github.com/Raghav-Kochhar/bdictate.git
