@@ -1,0 +1,40 @@
+namespace transcribe
+
+test "distance counts added, removed and replaced characters" {
+    assert distance("kitten", "sitting") == 3
+    assert distance("", "日本") == 2
+    assert distance("日本", "日本") == 0
+    assert distance("abc", "bc") == 1
+}
+
+test "a saved 8-bit model has the same weights" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let bytes = std.bytes.Bytes.new()
+        for x in transcribe.mat.noise(32 * 48 + 3, 5) { bytes.push_u16_le((x.to_bits() >> 16).to_u16()) }
+        let header = "{${described("a", "BF16", [32, 48], 0, 3072)},${described("b", "BF16", [3], 3072, 6)}}"
+        let whole = std.bytes.Bytes.new()
+        whole.push_u64_le(header.len())
+        whole.push_str(header)
+        whole.push_bytes(bytes)
+        std.sys.Fs.make_dir_all("in")?
+        std.sys.Fs.write("in/model.safetensors", std.bytes.Bytes.into_vec(move whole))?
+        std.sys.Fs.write("in/tokenizer.json", [7])?
+        shrink("in", "out")?
+        assert std.sys.Fs.read("out/tokenizer.json")? == [7]
+        let before = transcribe.weights.open("in/model.safetensors")?
+        defer transcribe.weights.close(move before)
+        let after = transcribe.weights.open("out/model.safetensors")?
+        defer transcribe.weights.close(move after)
+        assert transcribe.weights.place(after, "a", [32, 48])?.steps is .Some(_)
+        assert transcribe.weights.tensor(after, "b", [3])? == transcribe.weights.tensor(before, "b", [3])?
+        let v = transcribe.quant.pack_file(48, 32, before, [transcribe.weights.place(before, "a", [32, 48])?])?
+        let w = transcribe.quant.pack_file(48, 32, after, [transcribe.weights.place(after, "a", [32, 48])?])?
+        let want: Vec<f32> = Vec.filled(48, 0.0)
+        let got: Vec<f32> = Vec.filled(48, 0.0)
+        for o in 0u64..32 {
+            transcribe.quant.output(v, o, mut want)
+            transcribe.quant.output(w, o, mut got)
+            assert got == want
+        }
+    }
+}

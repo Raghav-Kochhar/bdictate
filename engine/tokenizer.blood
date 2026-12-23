@@ -1,0 +1,72 @@
+/// Turns token numbers into text, using the vocabulary in the model's `tokenizer.json`.
+namespace transcribe.tokenizer
+
+pub struct Error {
+    pub detail: str
+}
+
+pub struct Tokenizer {
+    /// The text of each token.
+    texts: Vec<str>
+    /// Whether each token is a control token, which never appears in the transcript.
+    special: Vec<bool>
+    ids: Map<str, u64>
+}
+
+pub fn parse(json: [u8]) -> Tokenizer fails { std.json.Bad } {
+    let texts: Vec<str> = Vec.filled(transcribe.decoder.VOCAB, "")
+    let special: Vec<bool> = Vec.filled(transcribe.decoder.VOCAB, false)
+    let ids: Map<str, u64> = Map.new()
+    let root = std.json.Cursor.new(json)
+    let vocab = root.field("model")?.field("vocab")?
+    while vocab.next_field()? is .Some(f) {
+        // Keys arrive as written in the file; reading one as a JSON string undoes its escapes.
+        let quoted = std.bytes.Bytes.new()
+        quoted.push_byte('"')
+        quoted.push_bytes(f.key_raw)
+        quoted.push_byte('"')
+        let text = std.json.Cursor.new(quoted).as_str()?
+        let id = f.value.as_u64()?
+        texts[id] = text.clone()
+        ids.insert(text, id)
+    }
+    let added = root.field("added_tokens")?
+    while added.next_elem()? is .Some(t) {
+        special[t.field("id")?.as_u64()?] = t.field("special")?.as_bool()?
+    }
+    Tokenizer { texts: texts, special: special, ids: ids }
+}
+
+/// The tokens that tell the decoder what to write: `language` is a code such as `en`, or `auto`, and
+/// `mode` is `verbatim` or `clean`.
+pub fn prompt(t: Tokenizer, language: str, mode: str) -> Vec<u64> fails { Error } {
+    let code = if language == "auto" { "unklang" } else { language }
+    let out: Vec<u64> = []
+    for name in ["\u{2581}", "<|startofcontext|>", "<|startoftranscript|>", "<|pnc|>", "<|$mode|>", "<|$code|>"] {
+        let .Some(id) = t.ids.lookup(name) else { fail Error { detail: "the model has no token $name" } }
+        out.push(id)
+    }
+    out
+}
+
+/// The byte a token such as `<0xE2>` stands for.
+priv fn byte_token(text: str) -> Option<u8> {
+    if text.len() != 6 || !text.starts_with("<0x") || !text.ends_with(">") { return .None }
+    let value: u8 = 0
+    for i in 3u64..5 {
+        let c = text.byte(i)
+        let digit = if c >= '0' && c <= '9' { c - '0' } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        value = value * 16 + digit
+    }
+    .Some(value)
+}
+
+/// The text of `tokens`, without control tokens or surrounding spaces.
+pub fn decode(t: Tokenizer, tokens: [u64]) -> str {
+    let out = std.bytes.Bytes.new()
+    for id in tokens {
+        if t.special[id] { continue }
+        if byte_token(t.texts[id]) is .Some(b) { out.push_byte(b) } else { out.push_str(t.texts[id].replace("\u{2581}", " ")) }
+    }
+    std.bytes.Bytes.into_str_lossy(move out).trim()
+}

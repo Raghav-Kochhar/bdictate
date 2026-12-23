@@ -1,0 +1,11 @@
+Package {
+    name: "bdictate"
+    version: "0.2.0"
+    entry: "bdictate.main"
+    caps: [.Fs, .Stdio, .Env, .Clock, .Scheduler]
+    deps: [Dep { name: "transcribe", caps: [.Fs, .Stdio, .Env, .Clock, .Scheduler] }]
+    ffi: Ffi {
+        symbols: ["*"]
+        windows: Link { libs: ["user32", "gdi32", "winmm"] }
+    }
+}

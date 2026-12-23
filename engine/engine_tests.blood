@@ -1,0 +1,13 @@
+namespace transcribe.engine
+
+test "only Chinese and Japanese are joined without spaces" {
+    assert mostly_chinese_or_japanese("\u{4eca}\u{65e5}\u{306f}\u{3044}\u{3044} GPU")
+    assert !mostly_chinese_or_japanese("\u{c624}\u{b298}")
+    assert !mostly_chinese_or_japanese("today")
+    assert !mostly_chinese_or_japanese("")
+}
+
+test "only all-zero audio counts as silent" {
+    assert is_silent([0.0, 0.0, 0.0])
+    assert !is_silent([0.0, 0.0, 0.00001])
+}

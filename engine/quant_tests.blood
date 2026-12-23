@@ -1,0 +1,86 @@
+namespace transcribe.quant
+
+/// Packs random weights and compares both multiplies with sums worked out from the packed weights.
+priv fn check_size(m: u64, k: u64, n: u64) needs { std.r#test.Asserts, std.tasks.Tasks } {
+    let x = transcribe.mat.noise(m * k, 1)
+    let w = pack(k, n, transcribe.mat.noise(k * n, 2), k, 1)
+    let got: Vec<f32> = Vec.filled(m * w.n, std.f32.NAN)
+    mul(m, x, w, mut got)
+    let par: Vec<f32> = Vec.filled(m * w.n, std.f32.NAN)
+    par_mul(m, x, w, mut par)
+    let weights: Vec<f32> = Vec.filled(k, 0.0)
+    for o in 0..w.n {
+        output(w, o, mut weights)
+        for r in 0..m {
+            let sum: f64 = 0.0
+            for p in 0..k { sum += x[r * k + p].to_f64() * weights[p].to_f64() }
+            assert (got[r * w.n + o].to_f64() - sum).abs() < 0.0001 * (k.to_f64() + 10.0)
+            assert (got[r * w.n + o] - par[r * w.n + o]).abs() < 0.0001
+        }
+    }
+}
+
+test "multiply is right at every edge size" {
+    provide { std.tasks.PoolTasks } {
+        for m in [1u64, 2, 5, 6, 7, 13, 80] {
+            for n in [1u64, 16, 33] {
+                for k in [1u64, 2, 9, 767, 768, 771] { check_size(m, k, n) }
+            }
+        }
+    }
+}
+
+test "packed weights are within half a step" {
+    provide { std.tasks.PoolTasks } {
+        let x = transcribe.mat.noise(9 * 20, 3)
+        // Stored input by input, as the attention code does.
+        let w = pack(9, 20, x, 1, 20)
+        let weights: Vec<f32> = Vec.filled(9, 0.0)
+        for o in 0u64..20 {
+            output(w, o, mut weights)
+            for p in 0u64..9 { assert (weights[p] - x[p * 20 + o]).abs() < 0.5 / 127.0 + 0.000001 }
+        }
+    }
+}
+
+test "packing from a file gives the same weights" {
+    let k: u64 = 48
+    let x = transcribe.mat.noise(2 * 16 * k, 4)
+    // Output 3 has no weights at all.
+    for p in 3 * k..4 * k { x[p] = 0.0 }
+    let header = "{\"a\":{\"dtype\":\"BF16\",\"shape\":[32,48],\"data_offsets\":[0,3072]}}"
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(header.len())
+    out.push_str(header)
+    for y in mut x {
+        let high = y.to_bits() >> 16
+        y = std.f32.from_bits(high << 16)
+        out.push_u16_le(high.to_u16())
+    }
+    let same = pack(k, 32, x, k, 1)
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("w.safetensors", std.bytes.Bytes.into_vec(move out))?
+        let file = transcribe.weights.open("w.safetensors")?
+        defer transcribe.weights.close(move file)
+        let at = transcribe.weights.place(file, "a", [32, 48])?
+        // The two halves of the matrix, the second one first.
+        let w = pack_file(k, 16, file, [transcribe.weights.skip(at, 16, k), at])?
+        let got: Vec<f32> = Vec.filled(k, 0.0)
+        let want: Vec<f32> = Vec.filled(k, 0.0)
+        for o in 0u64..32 {
+            output(w, o, mut got)
+            output(same, (o + 16) % 32, mut want)
+            for p in 0..k { assert got[p] == want[p] }
+        }
+    }
+}
+
+/// The largest inputs and weights, all adding up, must not overflow the 32-bit sums.
+test "extreme values do not overflow" {
+    provide { std.tasks.PoolTasks } {
+        let w = pack(4000, 16, Vec.filled<f32>(4000 * 16, -1.0), 4000, 1)
+        let y: Vec<f32> = Vec.filled(16, 0.0)
+        mul(1, Vec.filled<f32>(4000, -3.0), w, mut y)
+        for v in y { assert (v - 12000.0).abs() < 0.1 }
+    }
+}

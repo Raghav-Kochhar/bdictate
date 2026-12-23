@@ -1,0 +1,47 @@
+/// Keeps the speech model inside the program: `tokenizer.json`, `model.safetensors` and a short
+/// footer follow the program's own bytes, where Windows ignores them.
+namespace bdictate.bundle
+
+/// Ends a program that has a model.
+priv const MARK: str = "bdictate"
+/// Where the tokenizer starts, where the weights start, and the mark.
+priv const FOOTER: u64 = 24
+
+pub struct Error {
+    pub detail: str
+}
+
+/// A copy of `program` with the model in it, which opens no console window.
+pub fn pack(program: Vec<u8>, tokenizer: [u8], weights: [u8]) -> Vec<u8> fails { Error } {
+    let pe = std.bytes.load_u32_le(program, 0x3c).to_u64()
+    if std.bytes.load_u32_le(program, pe) != 0x4550 { fail Error { detail: "the program is not a Windows program" } }
+    let out = std.bytes.Bytes.with_capacity(program.len() + tokenizer.len() + weights.len() + FOOTER)
+    out.push_bytes(program)
+    // The subsystem: 3 is a console program, 2 is not. Blood has no build option for it.
+    out.put_u16_le(pe + 0x5c, 2)
+    out.push_bytes(tokenizer)
+    out.push_bytes(weights)
+    out.push_u64_le(program.len())
+    out.push_u64_le(program.len() + tokenizer.len())
+    out.push_str(MARK)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Loads the model inside the program `path`.
+pub fn load(path: str) -> transcribe.engine.Engine needs { std.sys.Fs, std.tasks.Tasks } fails { Error, transcribe.weights.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let (tokenizer, weights) = find(path)?
+    transcribe.engine.load_at(path, weights, tokenizer)?
+}
+
+/// The tokenizer inside the program `path`, and where its weights start.
+pub fn find(path: str) -> (Vec<u8>, u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let footer = std.sys.Fs.read_exact_at(file, std.sys.Fs.size(file)? - FOOTER, FOOTER)?
+    if !std.slice.eq(footer[16..FOOTER], std.bytes.of_str(MARK)) {
+        fail Error { detail: "this program has no speech model in it: build it with 'pack', or pass --model FOLDER" }
+    }
+    let from = std.bytes.load_u64_le(footer, 0)
+    let weights = std.bytes.load_u64_le(footer, 8)
+    (std.sys.Fs.read_exact_at(file, from, weights - from)?, weights)
+}

@@ -1,0 +1,21 @@
+namespace bdictate.keyboard_tests
+
+priv fn parsed(text: str) -> (u32, u32) {
+    let h = bdictate.keyboard.parse(text) catch { bdictate.keyboard.Unknown { .. } => return (0, 0) }
+    (h.modifiers, h.key)
+}
+
+test "hotkeys are read as Windows key codes" {
+    assert parsed("ctrl+space") == (2, 0x20)
+    assert parsed("ctrl+alt+c") == (3, 0x43)
+    assert parsed("shift+win+7") == (12, 0x37)
+    assert parsed("f") == (0, 0x46)
+    assert parsed("f1") == (0, 0x70)
+    assert parsed("f24") == (0, 0x87)
+}
+
+test "unknown hotkeys are refused" {
+    for text in ["", "ctrl+", "ctrl+f0", "ctrl+f25", "ctrl+fx", "hyper+a", "ctrl+aa", "ctrl+-"] {
+        assert parsed(text) == (0, 0)
+    }
+}

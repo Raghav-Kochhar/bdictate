@@ -1,0 +1,107 @@
+/// A soft coloured glow along the edges of the primary screen, fading inward.
+///
+/// It is a full-screen window with per-pixel transparency, so only the edges are visible. It ignores
+/// the mouse and never takes focus, so a paste still goes to the window you were typing in.
+namespace bdictate.glow
+
+@derive(Copy, Eq)
+pub enum State { Hidden, Recording, Transcribing, Saved, Failed }
+
+/// Pixels at 100% display scaling.
+priv const WIDTH: f32 = 10.0
+
+@derive(Copy)
+pub struct Glow {
+    window: u64
+    screen: u64
+    context: u64
+    bitmap: u64
+    /// Where the pixels of `bitmap` are.
+    pixels: u64
+    size: bdictate.win.Pair
+    shown: State
+}
+
+pub fn new() -> Glow needs { bdictate.win.Win } fails { bdictate.win.Error } {
+    // Popup; topmost, click-through, not on the taskbar, layered, never activated.
+    let window = bdictate.win.Win.create_window(0x0808_00a8, std.sys.utf8_to_utf16_nul("Static"), 0, 0x8000_0000, 0, 0, 0, 0, 0, 0, 0, 0)
+    if window == 0 { bdictate.win.refuse("create the glow window")? }
+    let screen = bdictate.win.Win.window_context(0)
+    Glow {
+        window: window
+        screen: screen
+        context: bdictate.win.Win.create_context(screen)
+        bitmap: 0
+        pixels: 0
+        size: bdictate.win.Pair { x: 0, y: 0 }
+        shown: .Hidden
+    }
+}
+
+pub fn show(mut g: Glow, state: State) needs { bdictate.win.Win } fails { bdictate.win.Error } {
+    if state == g.shown { return }
+    g.shown = state
+    if state == .Hidden {
+        let _ = bdictate.win.Win.show_window(g.window, 0)
+        return
+    }
+    fit_screen(mut g)?
+    let picture = draw(g.size.x.to_u64(), g.size.y.to_u64(), WIDTH * bdictate.win.Win.screen_dpi().to_f32() / 96.0, color(state))
+    bdictate.win.Win.copy_in(g.pixels, picture, picture.len())
+    let origin = bdictate.win.Pair { x: 0, y: 0 }
+    // Blend by the alpha of each pixel.
+    let blend: u32 = 0x01ff_0000
+    if bdictate.win.Win.update_layered(g.window, g.screen, origin, g.size, g.context, origin, 0, mut blend, 2) == 0 { bdictate.win.refuse("draw the glow")? }
+    let _ = bdictate.win.Win.show_window(g.window, 4)
+}
+
+/// Makes a new bitmap if the size of the screen changed.
+priv fn fit_screen(mut g: Glow) needs { bdictate.win.Win } fails { bdictate.win.Error } {
+    let size = bdictate.win.Pair { x: bdictate.win.Win.screen_metric(0), y: bdictate.win.Win.screen_metric(1) }
+    if size.x == g.size.x && size.y == g.size.y { return }
+    let pixels: u64 = 0
+    // A negative height puts the top row first.
+    let bitmap = bdictate.win.Win.create_bitmap(g.screen, bdictate.win.BitmapHeader { width: size.x, height: -size.y }, 0, mut pixels, 0, 0)
+    if bitmap == 0 { bdictate.win.refuse("create the glow picture")? }
+    let _ = bdictate.win.Win.select_object(g.context, bitmap)
+    if g.bitmap != 0 { let _ = bdictate.win.Win.delete_object(g.bitmap) }
+    g.bitmap = bitmap
+    g.pixels = pixels
+    g.size = size
+}
+
+/// Red, green, blue.
+priv fn color(state: State) -> [f32; 3] {
+    match state {
+        .Recording => [244.0, 63.0, 94.0],
+        .Transcribing => [99.0, 102.0, 241.0],
+        .Saved => [34.0, 197.0, 94.0],
+        .Hidden | .Failed => [120.0, 113.0, 108.0],
+    }
+}
+
+/// The pixels of a `w` by `h` glow that fades out `width` pixels from the edges: blue, green, red and
+/// alpha bytes, with the colours already multiplied by alpha.
+pub fn draw(w: u64, h: u64, width: f32, rgb: [f32; 3]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(4 * w * h, 0)
+    let reach = width.ceil().to_u64()
+    for y in 0..h {
+        let dy = std.num.min(y, h - 1 - y)
+        // Only the edges have colour: the middle of most rows is skipped.
+        let x: u64 = 0
+        while x < w {
+            let distance = std.num.min(dy, std.num.min(x, w - 1 - x))
+            if distance >= reach {
+                x = w - reach
+                continue
+            }
+            let strength = std.num.max(0.0f32, 1.0 - distance.to_f32() / width)
+            let alpha = strength * strength * 230.0
+            let at = 4 * (y * w + x)
+            for c in 0..3 { out[at + c] = (alpha * rgb[2 - c] / 255.0).to_u8() }
+            out[at + 3] = alpha.to_u8()
+            x += 1
+        }
+    }
+    out
+}

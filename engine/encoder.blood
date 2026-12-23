@@ -1,0 +1,397 @@
+/// The audio encoder: three strided convolutions that shorten the features eightfold, then 24
+/// Conformer blocks (feed-forward, attention, convolution, feed-forward) and a final norm.
+///
+/// Hidden states are row-major, one row of `WIDTH` values per 80 ms. Work is shared out by rows, and
+/// each task takes its rows through as many steps as it can before the threads meet again.
+namespace transcribe.encoder
+
+pub const WIDTH: u64 = 768
+pub const BLOCKS: u64 = 24
+priv const INNER: u64 = 2304
+priv const HEADS: u64 = 8
+priv const HEAD: u64 = 96
+priv const KERNEL: u64 = 9
+/// Channels in the strided convolutions.
+priv const CHANNELS: u64 = 256
+/// Feature bands left after the strided convolutions.
+priv const BANDS_LEFT: u64 = 16
+/// Output rows in one task of [[embed]].
+priv const EMBED_ROWS: u64 = 6
+/// A layer whose inputs are put in another order when it is loaded.
+pub const REORDERED: str = "encoder.pre_encode.out.weight"
+/// The longest chunk of audio, 35 seconds, gives 438 rows.
+priv const MAX_ROWS: u64 = 512
+
+/// A per-channel 3 x 3 convolution with stride 2, then a full mix of the channels.
+priv struct Shrink {
+    /// `CHANNELS` weights for each of the 9 kernel positions.
+    spatial: Vec<f32>
+    spatial_bias: Vec<f32>
+    mix: transcribe.nn.Linear
+}
+
+priv struct FeedForward {
+    norm: Vec<f32>
+    /// The gate, then the values it scales.
+    widen: transcribe.nn.Linear
+    down: transcribe.nn.Linear
+}
+
+priv struct Attention {
+    norm: Vec<f32>
+    /// Queries, then keys, then values.
+    qkv: transcribe.nn.Linear
+    out: transcribe.nn.Linear
+    q_norm: Vec<f32>
+    k_norm: Vec<f32>
+}
+
+priv struct Convolution {
+    norm: Vec<f32>
+    widen: transcribe.nn.Linear
+    /// `WIDTH` weights for each of the `KERNEL` time steps, with batch normalisation folded in.
+    depth: Vec<f32>
+    depth_bias: Vec<f32>
+    out: transcribe.nn.Linear
+}
+
+priv struct Block {
+    first: FeedForward
+    attention: Attention
+    convolution: Convolution
+    second: FeedForward
+}
+
+pub struct Encoder {
+    stem: transcribe.nn.Linear
+    shrink: Vec<Shrink>
+    project: transcribe.nn.Linear
+    blocks: Vec<Block>
+    norm: Vec<f32>
+    rope: transcribe.nn.Rope
+}
+
+/// Reorders an `outputs x inputs` weight matrix as `inputs` rows of `outputs`.
+priv fn transpose(w: [f32], outputs: u64, inputs: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(w.len())
+    for i in 0..inputs {
+        for o in 0..outputs { out.push(w[o * inputs + i]) }
+    }
+    out
+}
+
+priv fn load_shrink(file: transcribe.weights.File, spatial: u64) -> Shrink needs { std.sys.Fs, std.tasks.Tasks } fails { transcribe.weights.Error, std.sys.IoError } {
+    let name = "encoder.pre_encode.conv.$spatial"
+    let w = transcribe.weights.tensor(file, "$name.weight", [CHANNELS, 1, 3, 3])?
+    Shrink {
+        spatial: transpose(w, CHANNELS, 9)
+        spatial_bias: transcribe.weights.tensor(file, "$name.bias", [CHANNELS])?
+        mix: transcribe.nn.linear(file, "encoder.pre_encode.conv.${spatial + 1}", [CHANNELS, CHANNELS, 1, 1], true)?
+    }
+}
+
+priv fn load_feed_forward(file: transcribe.weights.File, block: str, which: str) -> FeedForward needs { std.sys.Fs, std.tasks.Tasks } fails { transcribe.weights.Error, std.sys.IoError } {
+    FeedForward {
+        norm: transcribe.weights.tensor(file, "$block.norm_$which.weight", [WIDTH])?
+        widen: transcribe.nn.joined(file, ["$block.$which.gate_proj", "$block.$which.up_proj"], [INNER, WIDTH], true)?
+        down: transcribe.nn.linear(file, "$block.$which.down_proj", [WIDTH, INNER], true)?
+    }
+}
+
+priv fn load_convolution(file: transcribe.weights.File, block: str) -> Convolution needs { std.sys.Fs, std.tasks.Tasks } fails { transcribe.weights.Error, std.sys.IoError } {
+    let depth = transpose(transcribe.weights.tensor(file, "$block.conv.depthwise_conv.weight", [WIDTH, 1, KERNEL])?, WIDTH, KERNEL)
+    let depth_bias = transcribe.weights.tensor(file, "$block.conv.depthwise_conv.bias", [WIDTH])?
+    let mean = transcribe.weights.tensor(file, "$block.conv.batch_norm.running_mean", [WIDTH])?
+    let variance = transcribe.weights.tensor(file, "$block.conv.batch_norm.running_var", [WIDTH])?
+    let scale = transcribe.weights.tensor(file, "$block.conv.batch_norm.weight", [WIDTH])?
+    let shift = transcribe.weights.tensor(file, "$block.conv.batch_norm.bias", [WIDTH])?
+    for c in 0..WIDTH {
+        let s = scale[c] / (variance[c] + 0.00001).sqrt()
+        for i in 0..KERNEL { depth[i * WIDTH + c] = depth[i * WIDTH + c] * s }
+        depth_bias[c] = (depth_bias[c] - mean[c]) * s + shift[c]
+    }
+    Convolution {
+        norm: transcribe.weights.tensor(file, "$block.norm_conv.weight", [WIDTH])?
+        widen: transcribe.nn.linear(file, "$block.conv.pointwise_conv1", [2 * WIDTH, WIDTH, 1], true)?
+        depth: depth
+        depth_bias: depth_bias
+        out: transcribe.nn.linear(file, "$block.conv.pointwise_conv2", [WIDTH, WIDTH, 1], true)?
+    }
+}
+
+pub fn load(file: transcribe.weights.File) -> Encoder needs { std.sys.Fs, std.tasks.Tasks } fails { transcribe.weights.Error, std.sys.IoError } {
+    let blocks: Vec<Block> = []
+    for i in 0..BLOCKS {
+        let b = "encoder.layers.$i"
+        blocks.push(Block {
+            first: load_feed_forward(file, b, "feed_forward1")?
+            attention: Attention {
+                norm: transcribe.weights.tensor(file, "$b.norm_self_att.weight", [WIDTH])?
+                qkv: transcribe.nn.joined(file, ["$b.self_attn.linear_q", "$b.self_attn.linear_k", "$b.self_attn.linear_v"], [WIDTH, WIDTH], false)?
+                out: transcribe.nn.linear(file, "$b.self_attn.linear_out", [WIDTH, WIDTH], true)?
+                q_norm: transcribe.weights.tensor(file, "$b.self_attn.q_norm.weight", [HEAD])?
+                k_norm: transcribe.weights.tensor(file, "$b.self_attn.k_norm.weight", [HEAD])?
+            }
+            convolution: load_convolution(file, b)?
+            second: load_feed_forward(file, b, "feed_forward2")?
+        })
+    }
+    // The file orders this layer's inputs channel first; the convolutions here end band first.
+    let inputs = CHANNELS * BANDS_LEFT
+    let stored = transcribe.weights.tensor(file, REORDERED, [WIDTH, inputs])?
+    let project: Vec<f32> = Vec.with_capacity<f32>(stored.len())
+    for o in 0..WIDTH {
+        for f in 0..BANDS_LEFT {
+            for c in 0..CHANNELS { project.push(stored[o * inputs + c * BANDS_LEFT + f]) }
+        }
+    }
+    Encoder {
+        stem: transcribe.nn.Linear {
+            weight: transcribe.quant.pack(9, CHANNELS, transcribe.weights.tensor(file, "encoder.pre_encode.conv.0.weight", [CHANNELS, 1, 3, 3])?, 9, 1)
+            bias: transcribe.weights.tensor(file, "encoder.pre_encode.conv.0.bias", [CHANNELS])?
+        }
+        shrink: [load_shrink(file, 2)?, load_shrink(file, 5)?]
+        project: transcribe.nn.Linear {
+            weight: transcribe.quant.pack(inputs, WIDTH, project, inputs, 1)
+            bias: transcribe.weights.tensor(file, "encoder.pre_encode.out.bias", [WIDTH])?
+        }
+        blocks: blocks
+        norm: transcribe.weights.tensor(file, "encoder.final_norm.weight", [WIDTH])?
+        rope: transcribe.nn.rope(HEAD, MAX_ROWS)
+    }
+}
+
+/// Rows `first..first + rows` of an image, out of the `all` rows it has.
+priv struct Strip {
+    first: u64
+    all: u64
+    bands: u64
+    values: Vec<f32>
+}
+
+/// The rows a stride-2, 3 x 3 convolution reads to give output rows `from..to`.
+priv fn needed(from: u64, to: u64, all: u64) -> (u64, u64) {
+    (if from == 0 { 0 } else { 2 * from - 1 }, std.num.min(2 * to, all))
+}
+
+/// Output rows `from..to` of a stride-2, 3 x 3 convolution over a single-channel image: each output
+/// position multiplies its 9 inputs by the stem's weights.
+priv fn run_stem(e: Encoder, x: Strip, from: u64, to: u64) -> Strip {
+    let bands = x.bands / 2
+    let patches: Vec<f32> = Vec.filled((to - from) * bands * 9, 0.0)
+    for t in from..to {
+        for f in 0..bands {
+            for i in 0u64..3 {
+                // Row and band numbers are one higher than the input they mean, to stay positive.
+                let row = t * 2 + i
+                if row == 0 || row > x.all { continue }
+                for j in 0u64..3 {
+                    let band = f * 2 + j
+                    if band == 0 || band > x.bands { continue }
+                    patches[((t - from) * bands + f) * 9 + i * 3 + j] = x.values[(row - 1 - x.first) * x.bands + band - 1]
+                }
+            }
+        }
+    }
+    let y: Vec<f32> = Vec.filled((to - from) * bands * CHANNELS, 0.0)
+    transcribe.nn.apply(e.stem, (to - from) * bands, patches, mut y)
+    transcribe.nn.silu(mut y)
+    Strip { first: from, all: (x.all + 1) / 2, bands: bands, values: y }
+}
+
+/// Output rows `from..to` of one of the later convolutions.
+priv fn run_shrink(s: Shrink, x: Strip, from: u64, to: u64) -> Strip {
+    let bands = x.bands / 2
+    let cells = (to - from) * bands
+    let mid: Vec<f32> = Vec.filled(cells * CHANNELS, 0.0)
+    for cell in 0..cells {
+        let t = from + cell / bands
+        let f = cell % bands
+        let _ = std.slice.copy_from(mut mid.items.slice_mut(cell * CHANNELS, (cell + 1) * CHANNELS), s.spatial_bias)
+        for i in 0u64..3 {
+            let row = t * 2 + i
+            if row == 0 || row > x.all { continue }
+            for j in 0u64..3 {
+                let band = f * 2 + j
+                if band == 0 || band > x.bands { continue }
+                let at = ((row - 1 - x.first) * x.bands + band - 1) * CHANNELS
+                let k = (i * 3 + j) * CHANNELS
+                add_product(mut mid.items.slice_mut(cell * CHANNELS, (cell + 1) * CHANNELS), x.values.view_of()[at..at + CHANNELS], s.spatial.view_of()[k..k + CHANNELS])
+            }
+        }
+    }
+    let y: Vec<f32> = Vec.filled(cells * CHANNELS, 0.0)
+    transcribe.nn.apply(s.mix, cells, mid, mut y)
+    transcribe.nn.silu(mut y)
+    Strip { first: from, all: (x.all + 1) / 2, bands: bands, values: y }
+}
+
+/// `y += a * b`, element by element.
+priv fn add_product(mut y: [f32], a: [f32], b: [f32]) requires a.len() == y.len() && b.len() == y.len() {
+    for i in 0..y.len() / 8 {
+        std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i * 8), std.simd.f32x8.load_slice(b, i * 8), std.simd.f32x8.load_slice(y, i * 8)).store_slice(mut y, i * 8)
+    }
+}
+
+/// Shortens the features eightfold and widens them to `WIDTH`. Each task takes a few output rows through
+/// every step, because the steps between are too big for the cache: 90 MB for a 26-second clip.
+pub fn embed(e: Encoder, mel: transcribe.features.Mel) -> Vec<f32> needs { std.tasks.Tasks } {
+    let half = (mel.frames + 1) / 2
+    let quarter = (half + 1) / 2
+    let h: Vec<f32> = Vec.filled((quarter + 1) / 2 * WIDTH, 0.0)
+    std.tasks.par_for_chunks_mut(mut h, EMBED_ROWS * WIDTH) { task, mut part =>
+        let rows = part.len() / WIDTH
+        let c = (task * EMBED_ROWS, task * EMBED_ROWS + rows)
+        let b = needed(c.0, c.1, quarter)
+        let a = needed(b.0, b.1, half)
+        let input = needed(a.0, a.1, mel.frames)
+        let bands = transcribe.features.BANDS
+        let x = Strip { first: input.0, all: mel.frames, bands: bands, values: std.slice.to_vec(mel.values.view_of()[input.0 * bands..input.1 * bands]) }
+        let y = run_shrink(e.shrink[1], run_shrink(e.shrink[0], run_stem(e, x, a.0, a.1), b.0, b.1), c.0, c.1)
+        transcribe.nn.apply(e.project, rows, y.values, mut part)
+    }
+    h
+}
+
+/// Adds half of the feed-forward output to `h`.
+priv fn run_feed_forward(f: FeedForward, mut h: [f32]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut h, transcribe.mat.task_rows(h.len() / WIDTH) * WIDTH) { _, mut part =>
+        let m = part.len() / WIDTH
+        let x: Vec<f32> = Vec.filled(m * WIDTH, 0.0)
+        let wide: Vec<f32> = Vec.filled(m * 2 * INNER, 0.0)
+        transcribe.nn.rms_norm(f.norm, part, mut x)
+        transcribe.nn.apply(f.widen, m, x, mut wide)
+        let mixed: Vec<f32> = Vec.filled(m * INNER, 0.0)
+        transcribe.nn.swiglu(INNER, wide, mut mixed)
+        transcribe.nn.apply(f.down, m, mixed, mut x)
+        transcribe.nn.add_scaled(mut part, x, 0.5)
+    }
+}
+
+/// One head's keys, transposed, and values, ready to multiply by.
+priv struct Head {
+    keys: transcribe.mat.Packed
+    values: transcribe.mat.Packed
+}
+
+priv fn run_attention(a: Attention, rope: transcribe.nn.Rope, mut h: [f32]) needs { std.tasks.Tasks } {
+    let rows = h.len() / WIDTH
+    let each = transcribe.mat.task_rows(rows)
+    // Each row holds its query, key and value vectors side by side.
+    let qkv: Vec<f32> = Vec.filled(rows * 3 * WIDTH, 0.0)
+    std.tasks.par_for_chunks_mut(mut qkv, each * 3 * WIDTH) { task, mut part =>
+        let m = part.len() / (3 * WIDTH)
+        let first = task * each
+        let x: Vec<f32> = Vec.filled(m * WIDTH, 0.0)
+        transcribe.nn.rms_norm(a.norm, h[first * WIDTH..(first + m) * WIDTH], mut x)
+        transcribe.nn.apply(a.qkv, m, x, mut part)
+        for r in 0..m {
+            let at = r * 3 * WIDTH
+            transcribe.nn.rms_scale(a.q_norm, mut part[at..at + WIDTH])
+            transcribe.nn.rms_scale(a.k_norm, mut part[at + WIDTH..at + 2 * WIDTH])
+            for i in 0..2 * HEADS {
+                transcribe.nn.rotate(rope, first + r, mut part[at + i * HEAD..at + (i + 1) * HEAD])
+            }
+        }
+    }
+    let ids: Vec<u64> = [0, 1, 2, 3, 4, 5, 6, 7]
+    let heads = std.tasks.par_map_dynamic(ids, 1) { i =>
+        let all: [f32] = qkv
+        Head {
+            keys: transcribe.mat.pack_strided(HEAD, rows, all[WIDTH + i * HEAD..all.len()], 1, 3 * WIDTH)
+            values: transcribe.mat.pack_strided(rows, HEAD, all[2 * WIDTH + i * HEAD..all.len()], 3 * WIDTH, 1)
+        }
+    }
+    let scale = 1.0 / HEAD.to_f32().sqrt()
+    std.tasks.par_for_chunks_mut(mut h, each * WIDTH) { task, mut part =>
+        let m = part.len() / WIDTH
+        let q: Vec<f32> = Vec.filled(m * HEAD, 0.0)
+        let scores: Vec<f32> = Vec.filled(m * rows, 0.0)
+        let mixed: Vec<f32> = Vec.filled(m * HEAD, 0.0)
+        let joined: Vec<f32> = Vec.filled(m * WIDTH, 0.0)
+        for i in 0..HEADS {
+            for r in 0..m {
+                let from = (task * each + r) * 3 * WIDTH + i * HEAD
+                for c in 0..HEAD { q[r * HEAD + c] = qkv[from + c] * scale }
+            }
+            transcribe.mat.mul(m, q, heads[i].keys, mut scores)
+            for r in 0..m { transcribe.nn.softmax(mut scores.items.slice_mut(r * rows, (r + 1) * rows)) }
+            transcribe.mat.mul(m, scores, heads[i].values, mut mixed)
+            for r in 0..m {
+                let at = r * WIDTH + i * HEAD
+                let _ = std.slice.copy_from(mut joined.items.slice_mut(at, at + HEAD), mixed.view_of()[r * HEAD..(r + 1) * HEAD])
+            }
+        }
+        let out: Vec<f32> = Vec.filled(m * WIDTH, 0.0)
+        transcribe.nn.apply(a.out, m, joined, mut out)
+        transcribe.nn.add_scaled(mut part, out, 1.0)
+    }
+}
+
+priv fn run_convolution(c: Convolution, mut h: [f32]) needs { std.tasks.Tasks } {
+    let rows = h.len() / WIDTH
+    let each = transcribe.mat.task_rows(rows)
+    let gated: Vec<f32> = Vec.filled(rows * WIDTH, 0.0)
+    std.tasks.par_for_chunks_mut(mut gated, each * WIDTH) { task, mut part =>
+        let m = part.len() / WIDTH
+        let first = task * each
+        let x: Vec<f32> = Vec.filled(m * WIDTH, 0.0)
+        let wide: Vec<f32> = Vec.filled(m * 2 * WIDTH, 0.0)
+        transcribe.nn.rms_norm(c.norm, h[first * WIDTH..(first + m) * WIDTH], mut x)
+        transcribe.nn.apply(c.widen, m, x, mut wide)
+        for r in 0..m {
+            let at = r * 2 * WIDTH
+            let w: [f32] = wide
+            transcribe.nn.glu(w[at..at + WIDTH], w[at + WIDTH..at + 2 * WIDTH], mut part[r * WIDTH..(r + 1) * WIDTH])
+        }
+    }
+    std.tasks.par_for_chunks_mut(mut h, each * WIDTH) { task, mut part =>
+        let m = part.len() / WIDTH
+        let mid: Vec<f32> = Vec.filled(m * WIDTH, 0.0)
+        for r in 0..m {
+            let _ = std.slice.copy_from(mut mid.items.slice_mut(r * WIDTH, (r + 1) * WIDTH), c.depth_bias)
+            for i in 0..KERNEL {
+                let row = task * each + r + i
+                if row < KERNEL / 2 || row - KERNEL / 2 >= rows { continue }
+                let from = (row - KERNEL / 2) * WIDTH
+                add_product(mut mid.items.slice_mut(r * WIDTH, (r + 1) * WIDTH), gated.view_of()[from..from + WIDTH], c.depth.view_of()[i * WIDTH..(i + 1) * WIDTH])
+            }
+        }
+        transcribe.nn.silu(mut mid)
+        let out: Vec<f32> = Vec.filled(m * WIDTH, 0.0)
+        transcribe.nn.apply(c.out, m, mid, mut out)
+        transcribe.nn.add_scaled(mut part, out, 1.0)
+    }
+}
+
+/// The four steps of a block, in the order they run.
+@derive(Copy)
+pub enum Part { First, Attention, Convolution, Second }
+
+/// Runs one step of block `i` on the hidden states, in place.
+pub fn run_part(e: Encoder, i: u64, part: Part, mut h: [f32]) needs { std.tasks.Tasks } {
+    match part {
+        .First => run_feed_forward(e.blocks[i].first, mut h),
+        .Attention => run_attention(e.blocks[i].attention, e.rope, mut h),
+        .Convolution => run_convolution(e.blocks[i].convolution, mut h),
+        .Second => run_feed_forward(e.blocks[i].second, mut h),
+    }
+}
+
+/// Runs the whole of block `i`.
+pub fn run_block(e: Encoder, i: u64, mut h: [f32]) needs { std.tasks.Tasks } {
+    for part in [Part.First, Part.Attention, Part.Convolution, Part.Second] { run_part(e, i, part, mut h) }
+}
+
+pub fn finish(e: Encoder, h: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(h.len(), 0.0)
+    transcribe.nn.rms_norm(e.norm, h, mut out)
+    out
+}
+
+/// The encoder's output for one chunk of audio, `WIDTH` values per row.
+pub fn encode(e: Encoder, mel: transcribe.features.Mel) -> Vec<f32> needs { std.tasks.Tasks } {
+    let h = embed(e, mel)
+    for i in 0..BLOCKS { run_block(e, i, mut h) }
+    finish(e, h)
+}

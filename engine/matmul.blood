@@ -1,0 +1,205 @@
+/// Dense `f32` matrix multiply, for matrices worked out while running: pure Blood, AVX2-sized vectors.
+/// Matrices used many times go through `transcribe.quant` instead.
+///
+/// `B` is first packed into panels of 16 columns; `A` and `C` are plain row-major slices.
+namespace transcribe.mat
+
+/// Columns in one packed panel: two 8-lane vectors.
+priv const NR: u64 = 16
+/// Rows of `A` the main kernel handles at once.
+priv const MR: u64 = 6
+/// Inner length handled before moving to the next panel, so a panel strip stays in L1.
+priv const KC: u64 = 384
+
+/// Sixteen neighbouring columns of one row of `B`.
+@derive(Copy)
+pub struct Pair {
+    lo: simd<f32, 8>
+    hi: simd<f32, 8>
+}
+
+/// The `f32` values whose bits are `v`.
+@inline
+pub fn floats(v: simd<u32, 8>) -> simd<f32, 8> {
+    let a = v.to_array()
+    std.simd.f32x8.from_array([
+        std.f32.from_bits(a[0]), std.f32.from_bits(a[1]), std.f32.from_bits(a[2]), std.f32.from_bits(a[3]),
+        std.f32.from_bits(a[4]), std.f32.from_bits(a[5]), std.f32.from_bits(a[6]), std.f32.from_bits(a[7]),
+    ])
+}
+
+/// `BF16` is the top half of an `f32`, so widening is exact.
+@inline
+pub fn widen(x: u16) -> f32 {
+    std.f32.from_bits(x.to_u32() << 16)
+}
+
+/// A `k x n` matrix stored as column panels: panel `j` is rows `0..k` of columns `16j..16j + 16`.
+pub struct Packed {
+    pub k: u64
+    pub n: u64
+    priv panels: Vec<Pair>
+}
+
+@inline
+priv fn zero8() -> simd<f32, 8> {
+    std.simd.f32x8.splat(0.0)
+}
+
+@inline
+priv fn panel_count(n: u64) -> u64 {
+    (n + NR - 1) / NR
+}
+
+/// Packs the row-major `k x n` matrix `b`.
+pub fn pack(k: u64, n: u64, b: [f32]) -> Packed requires b.len() == k * n {
+    pack_strided(k, n, b, n, 1)
+}
+
+/// Packs the `k x n` matrix whose element `(p, j)` is `b[p * down + j * across]`, padding the last
+/// panel with zeros.
+pub fn pack_strided(k: u64, n: u64, b: [f32], down: u64, across: u64) -> Packed {
+    let panels: Vec<Pair> = Vec.with_capacity<Pair>(k * panel_count(n))
+    let tmp: [f32; 16] = [0.0; 16]
+    for j in 0..panel_count(n) {
+        let from = j * NR
+        let cols = std.num.min(NR, n - from)
+        for i in cols..NR { tmp[i] = 0.0 }
+        for p in 0..k {
+            let at = p * down + from * across
+            for i in 0..cols { tmp[i] = b[at + i * across] }
+            panels.push(Pair { lo: std.simd.f32x8.load_slice(tmp, 0), hi: std.simd.f32x8.load_slice(tmp, 8) })
+        }
+    }
+    Packed { k: k, n: n, panels: panels }
+}
+
+/// Writes one 16-column result to the front of `c`, which may be shorter than 16 at the right edge.
+@inline
+priv fn put(mut c: [f32], lo: simd<f32, 8>, hi: simd<f32, 8>, first: bool) {
+    if c.len() >= NR {
+        if first {
+            lo.store_slice(mut c, 0)
+            hi.store_slice(mut c, 8)
+        } else {
+            (std.simd.f32x8.load_slice(c, 0) + lo).store_slice(mut c, 0)
+            (std.simd.f32x8.load_slice(c, 8) + hi).store_slice(mut c, 8)
+        }
+    } else {
+        let tmp: [f32; 16] = [0.0; 16]
+        lo.store_slice(mut tmp, 0)
+        hi.store_slice(mut tmp, 8)
+        for i in 0..c.len() {
+            c[i] = if first { tmp[i] } else { c[i] + tmp[i] }
+        }
+    }
+}
+
+/// Six rows of `A` by one panel strip: twelve accumulators, the most AVX2's 16 registers allow. `a`
+/// holds the rows' first values, then their second values, and so on.
+priv fn kernel6(a: [[f32; 6]], b: [Pair], mut c: [f32], ldc: u64, cols: u64, first: bool) requires a.len() == b.len() {
+    let l0 = zero8()
+    let h0 = zero8()
+    let l1 = zero8()
+    let h1 = zero8()
+    let l2 = zero8()
+    let h2 = zero8()
+    let l3 = zero8()
+    let h3 = zero8()
+    let l4 = zero8()
+    let h4 = zero8()
+    let l5 = zero8()
+    let h5 = zero8()
+    for p in 0..b.len() {
+        let row = b[p]
+        let x = a[p]
+        let lo = row.lo
+        let hi = row.hi
+        let x0 = std.simd.f32x8.splat(x[0])
+        l0 = std.simd.f32x8.fma(x0, lo, l0)
+        h0 = std.simd.f32x8.fma(x0, hi, h0)
+        let x1 = std.simd.f32x8.splat(x[1])
+        l1 = std.simd.f32x8.fma(x1, lo, l1)
+        h1 = std.simd.f32x8.fma(x1, hi, h1)
+        let x2 = std.simd.f32x8.splat(x[2])
+        l2 = std.simd.f32x8.fma(x2, lo, l2)
+        h2 = std.simd.f32x8.fma(x2, hi, h2)
+        let x3 = std.simd.f32x8.splat(x[3])
+        l3 = std.simd.f32x8.fma(x3, lo, l3)
+        h3 = std.simd.f32x8.fma(x3, hi, h3)
+        let x4 = std.simd.f32x8.splat(x[4])
+        l4 = std.simd.f32x8.fma(x4, lo, l4)
+        h4 = std.simd.f32x8.fma(x4, hi, h4)
+        let x5 = std.simd.f32x8.splat(x[5])
+        l5 = std.simd.f32x8.fma(x5, lo, l5)
+        h5 = std.simd.f32x8.fma(x5, hi, h5)
+    }
+    put(mut c[0..cols], l0, h0, first)
+    put(mut c[ldc..ldc + cols], l1, h1, first)
+    put(mut c[2 * ldc..2 * ldc + cols], l2, h2, first)
+    put(mut c[3 * ldc..3 * ldc + cols], l3, h3, first)
+    put(mut c[4 * ldc..4 * ldc + cols], l4, h4, first)
+    put(mut c[5 * ldc..5 * ldc + cols], l5, h5, first)
+}
+
+/// One row of `A` by one panel strip, for the rows left over after the six-row kernel.
+priv fn kernel1(a: [f32], b: [Pair], mut c: [f32], first: bool) {
+    let row: [f32] = a[0..b.len()]
+    let lo = zero8()
+    let hi = zero8()
+    for p in 0..b.len() {
+        let x = std.simd.f32x8.splat(row[p])
+        let y = b[p]
+        lo = std.simd.f32x8.fma(x, y.lo, lo)
+        hi = std.simd.f32x8.fma(x, y.hi, hi)
+    }
+    put(mut c, lo, hi, first)
+}
+
+/// `C = A * B` on this thread; `a` is `m x b.k` and `c` is `m x b.n`, both row-major.
+pub fn mul(m: u64, a: [f32], b: Packed, mut c: [f32]) requires a.len() == m * b.k && c.len() == m * b.n {
+    let k = b.k
+    let n = b.n
+    if k == 0 {
+        for x in mut c { x = 0.0 }
+        return
+    }
+    let sixes = m / MR
+    // The rows of the block being multiplied, six at a time and interleaved: the kernel then reads
+    // memory in order.
+    let rows: Vec<[f32; 6]> = Vec.filled(sixes * std.num.min(KC, k), [0.0; 6])
+    // With too few rows to reuse a strip from L1, reading each panel straight through is faster.
+    let step = if m < MR { k } else { KC }
+    let pc: u64 = 0
+    while pc < k {
+        let kc = std.num.min(step, k - pc)
+        for s in 0..sixes {
+            for r in 0..MR {
+                let from: [f32] = a[(s * MR + r) * k + pc..(s * MR + r) * k + pc + kc]
+                let to = rows.items.slice_mut(s * kc, (s + 1) * kc)
+                for p in 0..kc { to[p][r] = from[p] }
+            }
+        }
+        for j in 0..panel_count(n) {
+            let at = j * k + pc
+            let strip: [Pair] = b.panels.view_of()[at..at + kc]
+            let from = j * NR
+            let cols = std.num.min(NR, n - from)
+            for s in 0..sixes {
+                let i = s * MR
+                kernel6(rows.view_of()[s * kc..(s + 1) * kc], strip, mut c[i * n + from..(i + 5) * n + from + cols], n, cols, pc == 0)
+            }
+            for i in sixes * MR..m {
+                kernel1(a[i * k + pc..i * k + pc + kc], strip, mut c[i * n + from..i * n + from + cols], pc == 0)
+            }
+        }
+        pc += kc
+    }
+}
+
+/// How many of `m` rows to give each parallel task: one task per thread, in whole groups of `MR`.
+/// More, smaller tasks would each read all the weights from memory again.
+pub fn task_rows(m: u64) -> u64 needs { std.tasks.Tasks } {
+    let share = (m + std.tasks.Tasks.width() - 1) / std.tasks.Tasks.width()
+    std.num.max(1, (share + MR - 1) / MR) * MR
+}

@@ -1,0 +1,371 @@
+/// Matrix multiply with 8-bit weights and 16-bit inputs, for matrices that are used many times.
+///
+/// Each output's weights are scaled so that the largest is 127, and each row of input so that its
+/// largest is 16383. The products are summed exactly as 32-bit integers, then scaled back. Compared
+/// with `f32` this does twice the work in one instruction and reads half the memory of `BF16`.
+namespace transcribe.quant
+
+/// Outputs in one panel.
+priv const NR: u64 = 16
+/// Rows the kernel handles at once.
+priv const MR: u64 = 6
+/// Pairs of inputs summed before scaling back: `2 * 384 * 127 * 16383` still fits in 32 bits.
+priv const BLOCK: u64 = 384
+priv const LARGEST_INPUT: f32 = 16383.0
+priv const LARGEST_WEIGHT: f32 = 127.0
+/// `1.5 * 2^23`. Adding this to a small number leaves the number, rounded, in the low bits.
+priv const MIDDLE: f32 = 12582912.0
+
+/// The weights of 16 outputs for two neighbouring inputs, two weights for each output in turn.
+@derive(Copy)
+priv struct Pairs {
+    w: [i8; 32]
+}
+
+/// The weights of 16 outputs. Each panel has its own memory, so that threads can fill panels
+/// without the whole matrix being cleared first.
+priv struct Panel {
+    pairs: Vec<Pairs>
+    /// What one step of each output's weights is worth.
+    steps: [f32; 16]
+}
+
+/// Weights from `k` inputs to `n` outputs.
+pub struct Weights {
+    pub k: u64
+    pub n: u64
+    panels: Vec<Panel>
+}
+
+priv fn pairs(k: u64) -> u64 { (k + 1) / 2 }
+
+/// Packs the matrix whose weight from input `p` to output `o` is `x[o * across + p * down]`. Outputs are
+/// rounded up to a whole panel; the extra ones have no weights.
+pub fn pack(k: u64, n: u64, x: [f32], across: u64, down: u64) -> Weights requires k > 0 && n > 0 {
+    let count = (n + NR - 1) / NR
+    let panels: Vec<Panel> = []
+    for j in 0..count {
+        let panel = blank(k)
+        for i in 0..std.num.min(NR, n - j * NR) {
+            let from = (j * NR + i) * across
+            let top: f32 = 0.0
+            for p in 0..k { top = top.max(x[from + p * down].abs()) }
+            if top == 0.0 { continue }
+            panel.steps[i] = top / LARGEST_WEIGHT
+            let scale = 1.0 / panel.steps[i]
+            for p in 0..k { panel.pairs[p / 2].w[2 * i + p % 2] = (x[from + p * down] * scale + MIDDLE).to_bits().to_i8() }
+        }
+        panels.push(panel)
+    }
+    Weights { k: k, n: count * NR, panels: panels }
+}
+
+priv fn blank(k: u64) -> Panel {
+    Panel { pairs: Vec.filled(pairs(k), Pairs { w: [0; 32] }), steps: [1.0; 16] }
+}
+
+/// Packs matrices of `BF16` or 8-bit values as one, with the outputs of one after those of another. Each has
+/// `each` outputs and starts at one of `starts` in `file`.
+pub fn pack_file(k: u64, each: u64, file: transcribe.weights.File, starts: [transcribe.weights.Place]) -> Weights needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } requires each % NR == 0 && k % 16 == 0 {
+    // One run of panels for each task. Many small reads leave the heap in pieces, which slows down
+    // everything after them.
+    let run = std.num.max(1, each / NR / std.tasks.Tasks.width()) * NR
+    let count = (each + run - 1) / run
+    let read = std.tasks.par_map(Vec.from_fn(starts.len() * count) { j => j }) { j =>
+        let first = j % count * run
+        try read_panels(k, std.num.min(run, each - first) / NR, file, transcribe.weights.skip(starts[j / count], first, k))
+    }
+    let panels: Vec<Panel> = []
+    for part in move read {
+        let ready = part?
+        for panel in move ready { panels.push(panel) }
+    }
+    Weights { k: k, n: each * starts.len(), panels: panels }
+}
+
+/// Packs `count` panels of outputs whose weights start at `from` in `file`.
+priv fn read_panels(k: u64, count: u64, file: transcribe.weights.File, from: transcribe.weights.Place) -> Vec<Panel> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let panels: Vec<Panel> = Vec.with_capacity<Panel>(count)
+    let steps: [f32; 16] = [1.0; 16]
+    match from.steps {
+        .Some(at) => {
+            let worth = transcribe.weights.read(file, at, 4 * count * NR)?
+            let values = transcribe.weights.read(file, from.at, count * NR * k)?
+            for j in 0..count {
+                for i in 0..NR { steps[i] = std.f32.from_bits(std.bytes.load_u32_le(worth, 4 * (j * NR + i))) }
+                panels.push(pack_panel(k, values.view_of()[j * NR * k..(j + 1) * NR * k], steps))
+            }
+        }
+        .None => {
+            let bytes = transcribe.weights.read(file, from.at, 2 * count * NR * k)?
+            let values: Vec<u8> = Vec.filled(NR * k, 0)
+            for j in 0..count {
+                shrink(k, bytes.view_of()[2 * j * NR * k..2 * (j + 1) * NR * k], mut values, mut steps)
+                panels.push(pack_panel(k, values, steps))
+            }
+        }
+    }
+    panels
+}
+
+/// Rounds `BF16` weights, `k` for each output, to 8 bits: `values` gets an `i8` in each byte, and
+/// `steps` what one step of each output's weights is worth.
+pub fn shrink(k: u64, bytes: [u8], mut values: [u8], mut steps: [f32]) requires k % 16 == 0 && values.len() == steps.len() * k && bytes.len() == 2 * values.len() {
+    let middle = std.simd.f32x8.splat(MIDDLE)
+    for o in 0..steps.len() {
+        let row: [u8] = bytes[2 * o * k..2 * (o + 1) * k]
+        let most = std.simd.f32x8.splat(0.0)
+        for p in 0..k / 16 {
+            let x = std.simd.u32x8.load(row, 32 * p).to_array()
+            most = std.simd.f32x8.max(most, std.simd.f32x8.max(std.simd.f32x8.abs(firsts(x)), std.simd.f32x8.abs(seconds(x))))
+        }
+        let top = std.simd.f32x8.reduce_max(most)
+        // Any step will do when every weight is zero.
+        steps[o] = if top == 0.0 { 1.0 } else { top / LARGEST_WEIGHT }
+        let scale = std.simd.f32x8.splat(1.0 / steps[o])
+        for p in 0..k / 16 {
+            let x = std.simd.u32x8.load(row, 32 * p).to_array()
+            let a = (firsts(x) * scale + middle).to_array()
+            let b = (seconds(x) * scale + middle).to_array()
+            let small: [u8; 16] = [0; 16]
+            for r in 0..8 {
+                small[2 * r] = a[r].to_bits().to_u8()
+                small[2 * r + 1] = b[r].to_bits().to_u8()
+            }
+            std.simd.u8x16.from_array(small).store_slice(mut values, o * k + 16 * p)
+        }
+    }
+}
+
+/// Packs the 8-bit weights of 16 outputs.
+priv fn pack_panel(k: u64, values: [u8], steps: [f32]) -> Panel {
+    let panel = blank(k)
+    for i in 0..NR {
+        panel.steps[i] = steps[i]
+        let row: [u8] = values[i * k..(i + 1) * k]
+        for p in 0..k / 16 {
+            let x = std.simd.u8x16.load_slice(row, 16 * p).to_array()
+            for r in 0..8 {
+                panel.pairs[8 * p + r].w[2 * i] = x[2 * r].to_i8()
+                panel.pairs[8 * p + r].w[2 * i + 1] = x[2 * r + 1].to_i8()
+            }
+        }
+    }
+    panel
+}
+
+/// The first `BF16` value in each of eight pairs.
+@inline
+priv fn firsts(x: [u32; 8]) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([
+        std.f32.from_bits(x[0] << 16), std.f32.from_bits(x[1] << 16), std.f32.from_bits(x[2] << 16), std.f32.from_bits(x[3] << 16),
+        std.f32.from_bits(x[4] << 16), std.f32.from_bits(x[5] << 16), std.f32.from_bits(x[6] << 16), std.f32.from_bits(x[7] << 16),
+    ])
+}
+
+/// The second value in each.
+@inline
+priv fn seconds(x: [u32; 8]) -> simd<f32, 8> {
+    let y = x
+    for i in 0..8 { y[i] = x[i] & 0xffff0000 }
+    std.simd.f32x8.from_array([
+        std.f32.from_bits(y[0]), std.f32.from_bits(y[1]), std.f32.from_bits(y[2]), std.f32.from_bits(y[3]),
+        std.f32.from_bits(y[4]), std.f32.from_bits(y[5]), std.f32.from_bits(y[6]), std.f32.from_bits(y[7]),
+    ])
+}
+
+/// Rounds a number of up to 22 bits.
+@inline
+priv fn low_bits(x: f32) -> u32 {
+    (x + MIDDLE).to_bits()
+}
+
+/// Copies the weights of output `o` to `out`.
+pub fn output(w: Weights, o: u64, mut out: [f32]) requires o < w.n && out.len() == w.k {
+    for p in 0..w.k { out[p] = w.panels[o / NR].pairs[p / 2].w[2 * (o % NR) + p % 2].to_f32() * w.panels[o / NR].steps[o % NR] }
+}
+
+/// Repeats a pair of 16-bit inputs across a vector.
+@inline
+priv fn spread(x: u32) -> simd<i16, 16> {
+    let a = std.simd.u32x8.splat(x).to_array()
+    std.simd.i16x16.from_array([
+        a[0].to_i16(), (a[0] >> 16).to_i16(), a[1].to_i16(), (a[1] >> 16).to_i16(),
+        a[2].to_i16(), (a[2] >> 16).to_i16(), a[3].to_i16(), (a[3] >> 16).to_i16(),
+        a[4].to_i16(), (a[4] >> 16).to_i16(), a[5].to_i16(), (a[5] >> 16).to_i16(),
+        a[6].to_i16(), (a[6] >> 16).to_i16(), a[7].to_i16(), (a[7] >> 16).to_i16(),
+    ])
+}
+
+@inline
+priv fn weights(b: Pairs, at: u64) -> simd<i16, 16> {
+    std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(b.w, at))
+}
+
+@inline
+priv fn add_products(sum: simd<i32, 8>, a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i32, 8> {
+    std.simd.i32x8.wrapping_add(sum, std.simd.i16x16.madd(a, b))
+}
+
+/// Adds six rows by one block of a panel to `out`, before scaling by the outputs' steps.
+priv fn kernel6(a: [[u32; 6]], b: [Pairs], scale: [f32; 6], mut out: [simd<f32, 8>; 12]) requires a.len() == b.len() {
+    let zero = std.simd.i32x8.splat(0)
+    let l0 = zero
+    let h0 = zero
+    let l1 = zero
+    let h1 = zero
+    let l2 = zero
+    let h2 = zero
+    let l3 = zero
+    let h3 = zero
+    let l4 = zero
+    let h4 = zero
+    let l5 = zero
+    let h5 = zero
+    for p in 0..b.len() {
+        let lo = weights(b[p], 0)
+        let hi = weights(b[p], 16)
+        let x = a[p]
+        let x0 = spread(x[0])
+        l0 = add_products(l0, x0, lo)
+        h0 = add_products(h0, x0, hi)
+        let x1 = spread(x[1])
+        l1 = add_products(l1, x1, lo)
+        h1 = add_products(h1, x1, hi)
+        let x2 = spread(x[2])
+        l2 = add_products(l2, x2, lo)
+        h2 = add_products(h2, x2, hi)
+        let x3 = spread(x[3])
+        l3 = add_products(l3, x3, lo)
+        h3 = add_products(h3, x3, hi)
+        let x4 = spread(x[4])
+        l4 = add_products(l4, x4, lo)
+        h4 = add_products(h4, x4, hi)
+        let x5 = spread(x[5])
+        l5 = add_products(l5, x5, lo)
+        h5 = add_products(h5, x5, hi)
+    }
+    let sums = [l0, h0, l1, h1, l2, h2, l3, h3, l4, h4, l5, h5]
+    for i in 0u64..12 { out[i] = std.simd.f32x8.fma(sums[i].to_f32(), std.simd.f32x8.splat(scale[i / 2]), out[i]) }
+}
+
+/// [[kernel6]] for the first row of a group.
+priv fn kernel1(a: [[u32; 6]], b: [Pairs], scale: f32, mut out: [simd<f32, 8>; 12]) requires a.len() == b.len() {
+    let lo = std.simd.i32x8.splat(0)
+    let hi = std.simd.i32x8.splat(0)
+    for p in 0..b.len() {
+        let x = spread(a[p][0])
+        lo = add_products(lo, x, weights(b[p], 0))
+        hi = add_products(hi, x, weights(b[p], 16))
+    }
+    out[0] = std.simd.f32x8.fma(lo.to_f32(), std.simd.f32x8.splat(scale), out[0])
+    out[1] = std.simd.f32x8.fma(hi.to_f32(), std.simd.f32x8.splat(scale), out[1])
+}
+
+/// Rounds two inputs to 16 bits each and joins them.
+@inline
+priv fn join(x: f32, y: f32, scale: f32) -> u32 {
+    (low_bits(x * scale) & 0xffff) | (low_bits(y * scale) << 16)
+}
+
+/// Rows of input ready to multiply, six to a group; rows missing from the last group are zero.
+priv struct Inputs {
+    groups: Vec<[u32; 6]>
+    scales: Vec<[f32; 6]>
+}
+
+priv fn prepare(m: u64, k: u64, x: [f32]) -> Inputs {
+    let half = pairs(k)
+    let groups: Vec<[u32; 6]> = Vec.filled((m + MR - 1) / MR * half, [0; 6])
+    let scales: Vec<[f32; 6]> = Vec.filled((m + MR - 1) / MR, [0.0; 6])
+    for r in 0..m {
+        let row: [f32] = x[r * k..(r + 1) * k]
+        let top = transcribe.nn.largest_size(row)
+        let to = if top == 0.0 { 0.0 } else { LARGEST_INPUT / top }
+        scales[r / MR][r % MR] = top / LARGEST_INPUT
+        let group = groups.items.slice_mut(r / MR * half, (r / MR + 1) * half)
+        for p in 0..k / 2 { group[p][r % MR] = join(row[2 * p], row[2 * p + 1], to) }
+        if k % 2 == 1 { group[half - 1][r % MR] = join(row[k - 1], 0.0, to) }
+    }
+    Inputs { groups: groups, scales: scales }
+}
+
+/// Multiplies the `m` rows prepared as `x` by panels `panel..` of `w`, filling the `m x n` matrix `c`.
+priv fn mul_panels(m: u64, x: Inputs, w: Weights, panel: u64, n: u64, mut c: [f32]) {
+    let half = pairs(w.k)
+    // Several rows reuse a block of weights while it is still in the nearest cache. One row cannot, so
+    // it reads each panel straight through.
+    let stride = if m == 1 { half } else { BLOCK }
+    let zero = std.simd.f32x8.splat(0.0)
+    let from: u64 = 0
+    while from < half {
+        let to = std.num.min(from + stride, half)
+        for j in 0..n / NR {
+            let strip: [Pairs] = w.panels[panel + j].pairs
+            let lo = std.simd.f32x8.load_slice(w.panels[panel + j].steps, 0)
+            let hi = std.simd.f32x8.load_slice(w.panels[panel + j].steps, 8)
+            for g in 0..x.scales.len() {
+                let out: [simd<f32, 8>; 12] = [zero; 12]
+                let group: [[u32; 6]] = x.groups.view_of()[g * half..(g + 1) * half]
+                let at = from
+                while at < to {
+                    let end = std.num.min(at + BLOCK, to)
+                    if m - g * MR == 1 {
+                        kernel1(group[at..end], strip[at..end], x.scales[g][0], mut out)
+                    } else {
+                        kernel6(group[at..end], strip[at..end], x.scales[g], mut out)
+                    }
+                    at = end
+                }
+                for r in 0..std.num.min(MR, m - g * MR) {
+                    let y = (g * MR + r) * n + j * NR
+                    let a = out[2 * r] * lo
+                    let b = out[2 * r + 1] * hi
+                    if from == 0 {
+                        a.store_slice(mut c, y)
+                        b.store_slice(mut c, y + 8)
+                    } else {
+                        (std.simd.f32x8.load_slice(c, y) + a).store_slice(mut c, y)
+                        (std.simd.f32x8.load_slice(c, y + 8) + b).store_slice(mut c, y + 8)
+                    }
+                }
+            }
+        }
+        from = to
+    }
+}
+
+/// `y = x * w` on this thread; `x` is `m x w.k` and `y` is `m x w.n`, both row by row.
+pub fn mul(m: u64, x: [f32], w: Weights, mut y: [f32]) requires x.len() == m * w.k && y.len() == m * w.n {
+    mul_panels(m, prepare(m, w.k, x), w, 0, w.n, mut y)
+}
+
+/// [[mul]] shared out over the task pool: by rows, or by outputs when there are too few rows to go
+/// round.
+pub fn par_mul(m: u64, x: [f32], w: Weights, mut y: [f32]) needs { std.tasks.Tasks } requires x.len() == m * w.k && y.len() == m * w.n {
+    if m < MR * std.tasks.Tasks.width() {
+        let ready = prepare(m, w.k, x)
+        let each = std.num.max(1, w.n / NR / (4 * std.tasks.Tasks.width())) * NR
+        // Each task's outputs for every row, one task after another.
+        let parts: Vec<f32> = Vec.filled(m * w.n, 0.0)
+        std.tasks.par_for_chunks_mut(mut parts, m * each) { t, mut part =>
+            let here = part.len() / m
+            mul_panels(m, ready, w, t * each / NR, here, mut part)
+        }
+        for r in 0..m {
+            let from: u64 = 0
+            while from < w.n {
+                let here = std.num.min(each, w.n - from)
+                let at = m * from + r * here
+                let _ = std.slice.copy_from(mut y[r * w.n + from..r * w.n + from + here], parts.view_of()[at..at + here])
+                from += here
+            }
+        }
+        return
+    }
+    let each = transcribe.mat.task_rows(m)
+    std.tasks.par_for_chunks_mut(mut y, each * w.n) { t, mut part =>
+        let here = part.len() / w.n
+        mul(here, x[t * each * w.k..(t * each + here) * w.k], w, mut part)
+    }
+}

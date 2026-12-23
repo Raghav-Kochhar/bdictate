@@ -1,0 +1,7 @@
+Package {
+    name: "transcribe"
+    version: "0.1.0"
+    entry: "transcribe.main"
+    caps: [.Fs, .Stdio, .Env, .Clock, .Scheduler]
+    deps: [Dep { name: "blas", source: .Blood }, Dep { name: "audio", source: .Blood, caps: [.Fs] }]
+}

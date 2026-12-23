@@ -1,0 +1,46 @@
+namespace transcribe.mat
+
+/// Deterministic values in `-1.0..1.0`.
+pub fn noise(len: u64, seed: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(len)
+    let s = seed
+    for i in 0..len {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        out.push((s >> 40).to_f32() / 8388608.0 - 1.0)
+    }
+    out
+}
+
+/// `mul` against the reference BLAS, starting from an output full of NaN.
+priv fn check_size(m: u64, k: u64, n: u64) needs { std.r#test.Asserts } fails { blas.Error } {
+    let a = noise(m * k, 1)
+    let b = noise(k * n, 2)
+    let want: Vec<f32> = std.Vec.filled<f32>(m * n, 0.0)
+    provide { blas.Ref } {
+        blas.Blas.sgemm(.NoTrans, .NoTrans, m, n, k, 1.0, a, std.num.max(k, 1), b, std.num.max(n, 1), 0.0, mut want, std.num.max(n, 1))?
+    }
+    let packed = pack(k, n, b)
+    let got: Vec<f32> = std.Vec.filled<f32>(m * n, std.f32.NAN)
+    mul(m, a, packed, mut got)
+    for i in 0..m * n {
+        assert (got[i] - want[i]).abs() < 0.0005
+    }
+}
+
+test "multiply matches the reference at every edge size" {
+    for m in 1..=13 {
+        for n in [1u64, 7, 8, 15, 16, 17, 33] {
+            for k in [1u64, 5, 383, 384, 385] {
+                check_size(m, k, n)?
+            }
+        }
+    }
+}
+
+test "multiply matches the reference at attention size" {
+    check_size(125, 96, 125)?
+}
+
+test "empty inner dimension gives zeros" {
+    check_size(3, 0, 5)?
+}
