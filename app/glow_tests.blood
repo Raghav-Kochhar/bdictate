@@ -1,0 +1,14 @@
+namespace bdictate.glow_tests
+
+test "the glow is strongest at the edges and clear in the middle" {
+    let picture = bdictate.glow.draw(40, 30, 10.0, [255.0, 0.0, 51.0])
+    assert picture.len() == 4 * 40 * 30
+    // Blue, green, red, alpha.
+    assert picture[0] == 46 && picture[1] == 0 && picture[2] == 230 && picture[3] == 230
+    let right: u64 = 4 * (15 * 40 + 39)
+    assert picture[right + 3] == 230
+    let middle: u64 = 4 * (15 * 40 + 20)
+    assert picture[middle + 3] == 0
+    let near: u64 = 4 * (15 * 40 + 5)
+    assert picture[near + 3] == 57
+}

@@ -1,0 +1,264 @@
+/// Tools for building and checking the engine:
+/// `transcribe tool bench [one]` times the matrix multiply, on one thread or all of them.
+/// `transcribe tool weights FILE` prints a checksum of every tensor in a weights file.
+/// `transcribe tool shrink MODEL_DIR OUT_DIR` saves the model with 8-bit weights, at half the size.
+/// `transcribe tool features CLIP.wav OUT.f32` writes a clip's audio features as raw `f32` values.
+/// `transcribe tool trace MODEL_DIR CLIP.wav OUT.f32` writes the hidden states after every encoder
+/// step, then the decoder's scores for an English prompt.
+/// `transcribe tool verify MODEL_DIR` transcribes the clips listed in the model's `samples.json`, in both
+/// modes, shows where the text differs from what Cohere published, and fails if it differs much.
+/// `transcribe tool time MODEL_DIR CLIP.wav` shows how long each stage takes, as the median of 5 runs.
+namespace transcribe
+
+/// Times one size of multiply by 8-bit weights, as the model's layers do.
+priv fn time_size(name: str, m: u64, k: u64, n: u64, par: bool) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let a = std.Vec.filled<f32>(m * k, 0.5)
+    let c = std.Vec.filled<f32>(m * n, 0.0)
+    let weights = transcribe.quant.pack(k, n, std.Vec.filled<f32>(k * n, 0.25), k, 1)
+    report(name, m, k, n) {
+        if par { transcribe.quant.par_mul(m, a, weights, mut c) } else { transcribe.quant.mul(m, a, weights, mut c) }
+    }?
+}
+
+/// Times the `f32` multiply on one thread, with packing, as attention does it.
+priv fn time_attention() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let a = std.Vec.filled<f32>(375 * 96, 0.5)
+    let c = std.Vec.filled<f32>(375 * 375, 0.0)
+    let b = std.Vec.filled<f32>(96 * 375, 0.25)
+    report("attention", 375, 96, 375) { transcribe.mat.mul(375, a, transcribe.mat.pack(96, 375, b), mut c) }?
+}
+
+/// Prints the fastest and median of repeated runs as GFLOP/s.
+priv fn report(name: str, m: u64, k: u64, n: u64, run: || -> ()) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let times: Vec<u64> = []
+    let start = std.perf.now_ns()
+    while times.len() < 5 || std.perf.now_ns() - start < 400_000_000 {
+        let t = std.perf.now_ns()
+        run()
+        times.push(std.perf.now_ns() - t)
+    }
+    times.sort()
+    let flops = (2 * m * k * n).to_f64()
+    let best = flops / times[0].to_f64()
+    let mid = flops / times[times.len() / 2].to_f64()
+    std.sys.Stdio.write_out("$name best $best median $mid\n")?
+}
+
+priv fn bench(par: bool) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    time_size("ffn_up", 375, 768, 2304, par)?
+    time_size("ffn_down", 375, 2304, 768, par)?
+    time_size("proj", 375, 768, 768, par)?
+    time_attention()?
+    time_size("dec_ffn", 1, 1024, 3072, par)?
+    time_size("dec_vocab", 1, 1024, 16384, par)?
+}
+
+/// One line per tensor: its name, how many values it has, and a checksum that depends on their order.
+priv fn weights(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { transcribe.weights.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let file = transcribe.weights.open(path)?
+    defer transcribe.weights.close(move file)
+    for name in transcribe.weights.names(file) {
+        let values = transcribe.weights.tensor(file, name, transcribe.weights.shape(file, name)?)?
+        let sum: u64 = 0
+        for i in 0..values.len() {
+            sum = sum.wrapping_add((i + 1).wrapping_mul((values[i].to_bits() >> 16).to_u64()))
+        }
+        std.sys.Stdio.write_out("$name ${values.len()} $sum\n")?
+    }
+}
+
+/// Saves the weights that the engine rounds to 8 bits in that form, and everything else as it is.
+priv fn shrink(model: str, out: str) needs { std.sys.Fs } fails { transcribe.weights.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let file = transcribe.weights.open("$model/model.safetensors")?
+    defer transcribe.weights.close(move file)
+    let header: Vec<str> = []
+    let data = std.bytes.Bytes.new()
+    for name in transcribe.weights.names(file) {
+        let shape = transcribe.weights.shape(file, name)?
+        let k: u64 = 1
+        for d in shape[1..shape.len()] { k = k * d }
+        let place = transcribe.weights.place(file, name, shape)?
+        if place.steps is .Some(_) { fail transcribe.weights.Error { detail: "$model already has 8-bit weights" } }
+        let bytes = transcribe.weights.read(file, place.at, 2 * shape[0] * k)?
+        // The rest are small, and read as they are.
+        if shape[0] % 16 > 0 || k % 16 > 0 || name == transcribe.encoder.REORDERED {
+            header.push(described(name, "BF16", shape, data.len(), bytes.len()))
+            data.push_bytes(bytes)
+            continue
+        }
+        let values: Vec<u8> = Vec.filled(shape[0] * k, 0)
+        let steps: Vec<f32> = Vec.filled(shape[0], 0.0)
+        transcribe.quant.shrink(k, bytes, mut values, mut steps)
+        header.push(described(name, "I8", shape, data.len(), values.len()))
+        data.push_bytes(values)
+        header.push(described("$name.steps", "F32", shape[0..1], data.len(), 4 * steps.len()))
+        put(mut data, steps)
+    }
+    let whole = std.bytes.Bytes.new()
+    let text = "{${std.text.join(header, ",")}}"
+    whole.push_u64_le(text.len())
+    whole.push_str(text)
+    whole.push_bytes(data)
+    std.sys.Fs.make_dir_all(out)?
+    std.sys.Fs.write("$out/tokenizer.json", std.sys.Fs.read("$model/tokenizer.json")?)?
+    std.sys.Fs.write_atomic("$out/model.safetensors", whole)?
+}
+
+/// A tensor's entry in the header of a `.safetensors` file.
+priv fn described(name: str, kind: str, shape: [u64], from: u64, len: u64) -> str {
+    let dims: Vec<str> = []
+    for d in shape { dims.push("$d") }
+    "\"$name\":{\"dtype\":\"$kind\",\"shape\":[${std.text.join(dims, ",")}],\"data_offsets\":[$from,${from + len}]}"
+}
+
+priv fn put(mut bytes: std.bytes.Bytes, values: [f32]) {
+    for x in values { bytes.push_u32_le(x.to_bits()) }
+}
+
+priv fn trace(model: str, clip: str, out: str) needs { std.sys.Fs, std.tasks.Tasks } fails { audio.Error, transcribe.weights.Error, transcribe.tokenizer.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let e = transcribe.engine.load(model)?
+    let mel = transcribe.features.extract(e.extractor, transcribe.engine.read_clip(clip)?)
+    let bytes = std.bytes.Bytes.new()
+    let h = transcribe.encoder.embed(e.encoder, mel)
+    put(mut bytes, h)
+    for i in 0..transcribe.encoder.BLOCKS {
+        transcribe.encoder.run_block(e.encoder, i, mut h)
+        put(mut bytes, h)
+    }
+    let encoded = transcribe.encoder.finish(e.encoder, h)
+    put(mut bytes, encoded)
+    let states: Vec<transcribe.decoder.State> = [transcribe.decoder.start(e.decoder, encoded)]
+    for t in transcribe.tokenizer.prompt(e.tokenizer, "en", "verbatim")? {
+        put(mut bytes, transcribe.decoder.step(e.decoder, mut states, [[t]]))
+    }
+    std.sys.Fs.write(out, std.bytes.Bytes.into_vec(move bytes))?
+}
+
+priv fn features(clip: str, out: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { audio.Error, std.sys.IoError } {
+    let samples = transcribe.engine.read_clip(clip)?
+    let ex = transcribe.features.extractor()
+    let bytes = std.bytes.Bytes.new()
+    let from: u64 = 0
+    let start = std.perf.now_ns()
+    for end in transcribe.features.chunk_ends(samples) {
+        let mel = transcribe.features.extract(ex, samples.view_of()[from..end])
+        std.sys.Stdio.write_out("${mel.frames} frames\n")?
+        put(mut bytes, mel.values)
+        from = end
+    }
+    std.sys.Stdio.write_out("${(std.perf.now_ns() - start) / 1000} us\n")?
+    std.sys.Fs.write(out, std.bytes.Bytes.into_vec(move bytes))?
+}
+
+/// Prints the median time of 5 runs of `f`, and returns what the last one returned.
+priv fn stage<T>(name: str, f: () -> T) -> T needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let times: Vec<u64> = []
+    for _ in 0..4 {
+        let t = std.perf.now_ns()
+        let _ = f()
+        times.push(std.perf.now_ns() - t)
+    }
+    let t = std.perf.now_ns()
+    let out = f()
+    times.push(std.perf.now_ns() - t)
+    times.sort()
+    std.sys.Stdio.write_out("$name ${times[2] / 1000} us\n")?
+    out
+}
+
+priv fn time(model: str, clip: str) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { audio.Error, transcribe.weights.Error, transcribe.tokenizer.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let e = transcribe.engine.load(model)?
+    let samples = transcribe.engine.read_clip(clip)?
+    let mel = stage("features", { => transcribe.features.extract(e.extractor, samples) })?
+    let embedded = stage("embed", { => transcribe.encoder.embed(e.encoder, mel) })?
+    let h = embedded.clone()
+    stage("feed_forward x48", { => for i in 0..transcribe.encoder.BLOCKS { transcribe.encoder.run_part(e.encoder, i, .First, mut h); transcribe.encoder.run_part(e.encoder, i, .Second, mut h) } })?
+    stage("attention x24", { => for i in 0..transcribe.encoder.BLOCKS { transcribe.encoder.run_part(e.encoder, i, .Attention, mut h) } })?
+    stage("convolution x24", { => for i in 0..transcribe.encoder.BLOCKS { transcribe.encoder.run_part(e.encoder, i, .Convolution, mut h) } })?
+    let encoded = stage("encode", { => transcribe.encoder.encode(e.encoder, mel) })?
+    let chunks: Vec<transcribe.decoder.Chunk> = []
+    for _ in 0u64..16 { chunks.push(transcribe.decoder.Chunk { encoded: encoded.clone(), prompt: transcribe.tokenizer.prompt(e.tokenizer, "en", "verbatim")? }) }
+    let _ = stage("decoder start", { => transcribe.decoder.start(e.decoder, encoded) })?
+    let tokens = stage("decode", { => transcribe.decoder.transcribe_tokens(e.decoder, chunks.view_of()[0..1]) })?
+    let _ = stage("decode x16", { => transcribe.decoder.transcribe_tokens(e.decoder, chunks) })?
+    std.sys.Stdio.write_out("tokens ${tokens[0].len()}\n")?
+}
+
+/// The most characters in a thousand that [[verify]] lets differ from the published transcripts, which
+/// were made with exact weights.
+priv const ALLOWED: u64 = 1
+
+/// How many characters must be added, removed or replaced to turn `a` into `b`.
+priv fn distance(a: str, b: str) -> u64 {
+    let to: Vec<std.text.Char> = []
+    for c in b.chars() { to.push(c) }
+    // The distances from the characters of `a` so far to each start of `b`.
+    let row: Vec<u64> = Vec.from_fn(to.len() + 1) { j => j }
+    for c in a.chars() {
+        let diagonal = row[0]
+        row[0] += 1
+        for j in 0..to.len() {
+            let replaced = if to[j] == c { diagonal } else { diagonal + 1 }
+            diagonal = row[j + 1]
+            row[j + 1] = std.num.min(replaced, std.num.min(diagonal, row[j]) + 1)
+        }
+    }
+    row[to.len()]
+}
+
+/// Published transcripts that came out too different.
+pub struct Wrong {
+    pub detail: str
+}
+
+priv fn verify(model: str) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { Wrong, audio.Error, transcribe.weights.Error, transcribe.tokenizer.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let e = transcribe.engine.load(model)?
+    let json = std.sys.Fs.read("$model/samples.json")?
+    let samples = std.json.Cursor.new(json).field("samples")?
+    let names: Vec<str> = []
+    let clips: Vec<transcribe.engine.Clip> = []
+    // The published transcripts for each mode. They are NeMo's, because the others were made with random
+    // noise added to the audio.
+    let modes = ["verbatim", "clean"]
+    let want: Vec<Vec<str>> = [[], []]
+    while samples.next_elem()? is .Some(s) {
+        let name = s.field("audio")?.as_str()?
+        clips.push(transcribe.engine.Clip { samples: transcribe.engine.read_clip("$model/$name")?, language: s.field("language")?.as_str()? })
+        names.push(name)
+        for i in 0..modes.len() { want[i].push(s.field("outputs")?.field(modes[i])?.field("nemo_transcript")?.as_str()?) }
+    }
+    let total = clips.len() * modes.len()
+    let same: u64 = 0
+    let characters: u64 = 0
+    let wrong: u64 = 0
+    for i in 0..modes.len() {
+        let got = transcribe.engine.run(e, clips, modes[i])?
+        for c in 0..clips.len() {
+            for _ in want[i][c].chars() { characters += 1 }
+            if got[c] == want[i][c] {
+                same += 1
+                continue
+            }
+            wrong += distance(got[c], want[i][c])
+            std.sys.Stdio.write_out("${names[c]} ${modes[i]}\n  got  ${got[c]}\n  want ${want[i][c]}\n")?
+        }
+    }
+    std.sys.Stdio.write_out("$same of $total transcripts match; $wrong of $characters characters differ\n")?
+    if characters == 0 || 1000 * wrong > ALLOWED * characters { fail Wrong { detail: "too many characters differ" } }
+}
+
+/// Runs the tool named by `args`, or returns `false` if there is no such tool.
+priv fn tool(args: [str]) -> bool needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { Wrong, audio.Error, transcribe.weights.Error, transcribe.tokenizer.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    if args.len() == 0 { return false }
+    match args[0] {
+        "bench" => bench(args.len() == 1 || args[1] != "one")?,
+        "weights" if args.len() == 2 => weights(args[1])?,
+        "shrink" if args.len() == 3 => shrink(args[1], args[2])?,
+        "features" if args.len() == 3 => features(args[1], args[2])?,
+        "time" if args.len() == 3 => time(args[1], args[2])?,
+        "verify" if args.len() == 2 => verify(args[1])?,
+        "trace" if args.len() == 4 => trace(args[1], args[2], args[3])?,
+        _ => return false,
+    }
+    true
+}

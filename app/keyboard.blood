@@ -1,0 +1,105 @@
+/// Hotkeys, and the key presses the program sends.
+namespace bdictate.keyboard
+
+priv const ALT: u32 = 1
+priv const CTRL: u32 = 2
+priv const SHIFT: u32 = 4
+priv const WIN: u32 = 8
+
+priv const KEY_CTRL: u16 = 0x11
+pub const KEY_V: u16 = 0x56
+pub const KEY_INSERT: u16 = 0x2d
+
+/// Flags of a sent key.
+pub const EXTENDED: u32 = 1
+priv const RELEASE: u32 = 2
+
+@derive(Copy, Eq, Show)
+pub struct Hotkey {
+    pub modifiers: u32
+    pub key: u32
+}
+
+/// Not a hotkey this program understands.
+@derive(Eq, Show)
+pub struct Unknown {
+    pub detail: str
+}
+
+/// Reads a hotkey such as `ctrl+alt+d`.
+pub fn parse(text: str) -> Hotkey fails { Unknown } {
+    let parts = text.split("+")
+    let modifiers: u32 = 0
+    for i in 0..parts.len() - 1 {
+        modifiers = modifiers | match parts[i] {
+            "alt" => ALT,
+            "ctrl" => CTRL,
+            "shift" => SHIFT,
+            "win" => WIN,
+            _ => fail Unknown { detail: "unknown modifier '${parts[i]}': use alt, ctrl, shift or win" },
+        }
+    }
+    let name = parts[parts.len() - 1]
+    let key = named_key(name)
+    if key == 0 { fail Unknown { detail: "unknown key '$name'" } }
+    Hotkey { modifiers: modifiers, key: key }
+}
+
+/// The virtual-key code of `name`, or 0.
+priv fn named_key(name: str) -> u32 {
+    if name.len() == 1 {
+        let c = name.byte(0).to_u32()
+        if c >= 0x61 && c <= 0x7a { return c - 0x20 }
+        if c >= 0x30 && c <= 0x39 { return c }
+        return 0
+    }
+    if name.starts_with("f") {
+        let number = std.num.parse_u64(name[1..name.len()]) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+        return if number >= 1 && number <= 24 { 0x6f + number.to_u32() } else { 0 }
+    }
+    match name {
+        "space" => 0x20,
+        "enter" => 0x0d,
+        "tab" => 0x09,
+        "pause" => 0x13,
+        "scrolllock" => 0x91,
+        _ => 0,
+    }
+}
+
+priv fn is_down(key: i32) -> bool needs { bdictate.win.Win } {
+    bdictate.win.Win.key_state(key) < 0
+}
+
+/// The modifiers being held.
+priv fn held_modifiers() -> u32 needs { bdictate.win.Win } {
+    let held: u32 = 0
+    if is_down(0x12) { held = held | ALT }
+    if is_down(0x11) { held = held | CTRL }
+    if is_down(0x10) { held = held | SHIFT }
+    if is_down(0x5b) || is_down(0x5c) { held = held | WIN }
+    held
+}
+
+/// Whether the key and every modifier of the hotkey are down.
+pub fn is_held(h: Hotkey) -> bool needs { bdictate.win.Win } {
+    is_down(h.key.to_i32()) && held_modifiers() & h.modifiers == h.modifiers
+}
+
+/// Sends Ctrl and `key` to the focused window.
+pub fn press_ctrl(key: u16, flags: u32) needs { bdictate.win.Win } fails { bdictate.win.Error } {
+    // Waits for as long as a modifier is held. Ctrl+V with Alt held is a different shortcut, and if
+    // Ctrl is held to record the next dictation, the release sent below would end that recording.
+    while held_modifiers() != 0 { bdictate.win.Win.sleep(10) }
+    let inputs: Vec<bdictate.win.KeyInput> = [
+        input(KEY_CTRL, 0),
+        input(key, flags),
+        input(key, flags | RELEASE),
+        input(KEY_CTRL, RELEASE),
+    ]
+    if bdictate.win.Win.send_input(4, inputs, 40) != 4 { bdictate.win.refuse("send a key press")? }
+}
+
+priv fn input(key: u16, flags: u32) -> bdictate.win.KeyInput {
+    bdictate.win.KeyInput { kind: 1, key: key, flags: flags }
+}

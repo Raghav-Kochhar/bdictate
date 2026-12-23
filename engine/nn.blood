@@ -1,0 +1,213 @@
+/// The small building blocks the encoder and decoder share: linear layers, RMS normalisation,
+/// activations, softmax and rotary position embeddings. Vectors are plain `f32` slices, and every
+/// width in the model is a multiple of 8.
+namespace transcribe.nn
+
+/// `y = x * weight + bias`; `bias` is empty for a layer without one.
+pub struct Linear {
+    pub weight: transcribe.quant.Weights
+    pub bias: Vec<f32>
+}
+
+/// Reads `NAME.weight`, whose first dimension is the outputs and the rest together the inputs, and
+/// `NAME.bias` if the layer has one.
+pub fn linear(file: transcribe.weights.File, name: str, shape: [u64], has_bias: bool) -> Linear needs { std.sys.Fs, std.tasks.Tasks } fails { transcribe.weights.Error, std.sys.IoError } {
+    joined(file, [name.clone()], shape, has_bias)?
+}
+
+/// Reads layers of the same shape that share an input as one layer, with their outputs one after
+/// another.
+pub fn joined(file: transcribe.weights.File, names: [str], shape: [u64], has_bias: bool) -> Linear needs { std.sys.Fs, std.tasks.Tasks } fails { transcribe.weights.Error, std.sys.IoError } {
+    let starts: Vec<transcribe.weights.Place> = []
+    let bias: Vec<f32> = []
+    for name in names {
+        starts.push(transcribe.weights.place(file, "$name.weight", shape)?)
+        if has_bias { bias.append_copy(transcribe.weights.tensor(file, "$name.bias", [shape[0]])?) }
+    }
+    let inputs: u64 = 1
+    for d in shape[1..shape.len()] { inputs = inputs * d }
+    Linear { weight: transcribe.quant.pack_file(inputs, shape[0], file, starts)?, bias: bias }
+}
+
+/// Runs `l` on the `m` rows of `x` on this thread.
+pub fn apply(l: Linear, m: u64, x: [f32], mut y: [f32]) {
+    transcribe.quant.mul(m, x, l.weight, mut y)
+    add_bias(l, m, mut y)
+}
+
+/// [[apply]] across the task pool.
+pub fn par_apply(l: Linear, m: u64, x: [f32], mut y: [f32]) needs { std.tasks.Tasks } {
+    transcribe.quant.par_mul(m, x, l.weight, mut y)
+    add_bias(l, m, mut y)
+}
+
+priv fn add_bias(l: Linear, m: u64, mut y: [f32]) {
+    if l.bias.is_empty() { return }
+    let n = l.bias.len()
+    for i in 0..m { add_scaled(mut y[i * n..(i + 1) * n], l.bias, 1.0) }
+}
+
+/// `y += scale * x`.
+pub fn add_scaled(mut y: [f32], x: [f32], scale: f32) requires x.len() == y.len() && x.len() % 8 == 0 {
+    let s = std.simd.f32x8.splat(scale)
+    for i in 0..x.len() / 8 {
+        std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, i * 8), s, std.simd.f32x8.load_slice(y, i * 8)).store_slice(mut y, i * 8)
+    }
+}
+
+pub fn dot(x: [f32], y: [f32]) -> f32 requires x.len() == y.len() && x.len() % 8 == 0 {
+    let sum = std.simd.f32x8.splat(0.0)
+    for i in 0..x.len() / 8 {
+        sum = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, i * 8), std.simd.f32x8.load_slice(y, i * 8), sum)
+    }
+    sum.reduce_add()
+}
+
+/// The size of the largest value in `x`, ignoring signs.
+pub fn largest_size(x: [f32]) -> f32 {
+    let top: f32 = 0.0
+    for v in x { top = top.max(v.abs()) }
+    top
+}
+
+/// Scales each row of `x`, as wide as `weight`, to root mean square 1 and then by `weight`.
+pub fn rms_norm(weight: [f32], x: [f32], mut y: [f32]) requires x.len() == y.len() && x.len() % weight.len() == 0 {
+    let _ = std.slice.copy_from(mut y, x)
+    rms_scale(weight, mut y)
+}
+
+/// [[rms_norm]] in place.
+pub fn rms_scale(weight: [f32], mut x: [f32]) requires x.len() % weight.len() == 0 {
+    let n = weight.len()
+    for r in 0..x.len() / n {
+        let size = dot(x[r * n..(r + 1) * n], x[r * n..(r + 1) * n])
+        let scale = std.simd.f32x8.splat(1.0 / (size / n.to_f32() + 0.000000000244140625).sqrt())
+        for i in 0..n / 8 {
+            let v = std.simd.f32x8.load_slice(x, r * n + i * 8) * scale * std.simd.f32x8.load_slice(weight, i * 8)
+            v.store_slice(mut x, r * n + i * 8)
+        }
+    }
+}
+
+@inline
+priv fn bits(v: simd<f32, 8>) -> simd<u32, 8> {
+    let a = v.to_array()
+    std.simd.u32x8.from_array([
+        a[0].to_bits(), a[1].to_bits(), a[2].to_bits(), a[3].to_bits(),
+        a[4].to_bits(), a[5].to_bits(), a[6].to_bits(), a[7].to_bits(),
+    ])
+}
+
+/// `2^n` for the whole number `n` held in the low bits of `1.5 * 2^23 + n`.
+@inline @overflow(wrap)
+priv fn exp2_of(shifted: simd<f32, 8>) -> simd<f32, 8> {
+    transcribe.mat.floats((bits(shifted) << std.simd.u32x8.splat(23)) + std.simd.u32x8.splat(0x3f800000))
+}
+
+/// `e^x` to within about 2 units in the last place, for `x` held to `-87..=88`.
+@inline
+pub fn exp(x: simd<f32, 8>) -> simd<f32, 8> {
+    let c = std.simd.f32x8.splat(-87.0).max(x).min(std.simd.f32x8.splat(88.0))
+    let shift = std.simd.f32x8.splat(12582912.0)
+    let shifted = std.simd.f32x8.fma(c, std.simd.f32x8.splat(1.44269504), shift)
+    let n = shifted - shift
+    let r = std.simd.f32x8.fma(n, std.simd.f32x8.splat(-0.693145751953125), c)
+    r = std.simd.f32x8.fma(n, std.simd.f32x8.splat(-0.000001428606820309), r)
+    let p = std.simd.f32x8.splat(0.00019875691500)
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.0013981999507))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.0083334519073))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.041665795894))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.16666665459))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.50000001201))
+    p = std.simd.f32x8.fma(p * r, r, r) + std.simd.f32x8.splat(1.0)
+    p * exp2_of(shifted)
+}
+
+@inline
+priv fn sigmoid(x: simd<f32, 8>) -> simd<f32, 8> {
+    let one = std.simd.f32x8.splat(1.0)
+    one / (one + exp(-x))
+}
+
+/// `x * sigmoid(x)`, in place.
+pub fn silu(mut x: [f32]) requires x.len() % 8 == 0 {
+    for i in 0..x.len() / 8 {
+        let v = std.simd.f32x8.load_slice(x, i * 8)
+        (v * sigmoid(v)).store_slice(mut x, i * 8)
+    }
+}
+
+/// Each row of `x` holds `n` gates and then `n` values; `y = silu(gate) * value`.
+pub fn swiglu(n: u64, x: [f32], mut y: [f32]) requires x.len() == 2 * y.len() && y.len() % n == 0 && n % 8 == 0 {
+    for r in 0..y.len() / n {
+        let gate: [f32] = x[2 * r * n..(2 * r + 1) * n]
+        let value: [f32] = x[(2 * r + 1) * n..(2 * r + 2) * n]
+        for i in 0..n / 8 {
+            let v = std.simd.f32x8.load_slice(gate, i * 8)
+            (v * sigmoid(v) * std.simd.f32x8.load_slice(value, i * 8)).store_slice(mut y, r * n + i * 8)
+        }
+    }
+}
+
+/// `y = x * sigmoid(gate)`.
+pub fn glu(x: [f32], gate: [f32], mut y: [f32]) requires gate.len() == y.len() && x.len() == y.len() && x.len() % 8 == 0 {
+    for i in 0..x.len() / 8 {
+        (std.simd.f32x8.load_slice(x, i * 8) * sigmoid(std.simd.f32x8.load_slice(gate, i * 8))).store_slice(mut y, i * 8)
+    }
+}
+
+/// Turns `x` into weights that sum to 1.
+pub fn softmax(mut x: [f32]) requires x.len() > 0 {
+    let top = x[0]
+    for v in x { top = if v > top { v } else { top } }
+    let whole = x.len() / 8
+    let shift = std.simd.f32x8.splat(-top)
+    let sums = std.simd.f32x8.splat(0.0)
+    for i in 0..whole {
+        let e = exp(std.simd.f32x8.load_slice(x, i * 8) + shift)
+        e.store_slice(mut x, i * 8)
+        sums = sums + e
+    }
+    let sum = sums.reduce_add()
+    for i in whole * 8..x.len() {
+        x[i] = exp(std.simd.f32x8.splat(x[i] - top)).lane(0)
+        sum += x[i]
+    }
+    let scale = std.simd.f32x8.splat(1.0 / sum)
+    for i in 0..whole { (std.simd.f32x8.load_slice(x, i * 8) * scale).store_slice(mut x, i * 8) }
+    for i in whole * 8..x.len() { x[i] = x[i] / sum }
+}
+
+/// Rotary position embedding for heads of width `2 * half`.
+pub struct Rope {
+    half: u64
+    cos: Vec<f32>
+    sin: Vec<f32>
+}
+
+/// Tables for positions `0..positions`.
+pub fn rope(width: u64, positions: u64) -> Rope {
+    let half = width / 2
+    let cos: Vec<f32> = []
+    let sin: Vec<f32> = []
+    for p in 0..positions {
+        for i in 0..half {
+            let angle = p.to_f64() / ((10000.0f64).ln() * i.to_f64() / half.to_f64()).exp()
+            cos.push(angle.cos().to_f32())
+            sin.push(angle.sin().to_f32())
+        }
+    }
+    Rope { half: half, cos: cos, sin: sin }
+}
+
+/// Rotates the head vector `x` to position `p`.
+pub fn rotate(r: Rope, p: u64, mut x: [f32]) requires x.len() == 2 * r.half {
+    for i in 0..r.half / 8 {
+        let c = std.simd.f32x8.load_slice(r.cos, p * r.half + i * 8)
+        let s = std.simd.f32x8.load_slice(r.sin, p * r.half + i * 8)
+        let a = std.simd.f32x8.load_slice(x, i * 8)
+        let b = std.simd.f32x8.load_slice(x, r.half + i * 8)
+        (a * c - b * s).store_slice(mut x, i * 8)
+        (b * c + a * s).store_slice(mut x, r.half + i * 8)
+    }
+}

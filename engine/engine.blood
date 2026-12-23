@@ -1,0 +1,108 @@
+/// The whole path from audio samples to text.
+namespace transcribe.engine
+
+pub struct Engine {
+    pub extractor: transcribe.features.Extractor
+    pub encoder: transcribe.encoder.Encoder
+    pub decoder: transcribe.decoder.Decoder
+    pub tokenizer: transcribe.tokenizer.Tokenizer
+}
+
+/// Loads `model.safetensors` and `tokenizer.json` from `folder`.
+pub fn load(folder: str) -> Engine needs { std.sys.Fs, std.tasks.Tasks } fails { transcribe.weights.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    load_at("$folder/model.safetensors", 0, std.sys.Fs.read("$folder/tokenizer.json")?)?
+}
+
+/// Loads the weights that start `base` bytes into `path`, with the contents of a `tokenizer.json`.
+pub fn load_at(path: str, base: u64, tokenizer: [u8]) -> Engine needs { std.sys.Fs, std.tasks.Tasks } fails { transcribe.weights.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let file = transcribe.weights.open_at(path, base)?
+    defer transcribe.weights.close(move file)
+    Engine {
+        extractor: transcribe.features.extractor()
+        encoder: transcribe.encoder.load(file)?
+        decoder: transcribe.decoder.load(file)?
+        tokenizer: transcribe.tokenizer.parse(tokenizer)?
+    }
+}
+
+/// Decodes a WAV file to the 16 kHz mono samples the model needs.
+pub fn read_clip(path: str) -> Vec<f32> needs { std.sys.Fs } fails { audio.Error, std.sys.IoError } {
+    let wav = audio.decode_wav_mono(std.sys.Fs.read(path)?)?
+    let rate = transcribe.features.SAMPLE_RATE.to_u32()
+    if wav.sample_rate == rate { return wav.samples }
+    let out: Vec<f32> = Vec.filled(audio.resampled_frames(wav.samples.len(), wav.sample_rate, rate), 0.0)
+    let r = audio.MonoResampler.new(wav.sample_rate, rate)
+    let done = r.process(wav.samples, mut out).written
+    while done < out.len() {
+        let more = r.flush(mut out.items.slice_mut(done, out.len()))
+        if more == 0 { break }
+        done += more
+    }
+    out
+}
+
+/// Audio to transcribe.
+pub struct Clip {
+    /// 16 kHz mono samples.
+    pub samples: Vec<f32>
+    /// A code such as `en`, or `auto`.
+    pub language: str
+}
+
+/// The transcript of each clip. `mode` is `verbatim`, or `clean` to leave out filler words.
+pub fn run(e: Engine, clips: [Clip], mode: str) -> Vec<str> needs { std.tasks.Tasks } fails { transcribe.tokenizer.Error } {
+    let chunks: Vec<transcribe.decoder.Chunk> = []
+    // Which clip each chunk comes from.
+    let owners: Vec<u64> = []
+    for c in 0..clips.len() {
+        let prompt = transcribe.tokenizer.prompt(e.tokenizer, clips[c].language, mode)?
+        let samples: [f32] = clips[c].samples
+        let from: u64 = 0
+        for end in transcribe.features.chunk_ends(samples) {
+            let chunk: [f32] = samples[from..end]
+            from = end
+            // The model makes up words for digital silence.
+            if is_silent(chunk) { continue }
+            let mel = transcribe.features.extract(e.extractor, chunk)
+            // Scaling a band to standard deviation 1 needs at least two frames.
+            if mel.frames < 2 { continue }
+            chunks.push(transcribe.decoder.Chunk { encoded: transcribe.encoder.encode(e.encoder, mel), prompt: prompt.clone() })
+            owners.push(c)
+        }
+    }
+    let tokens = transcribe.decoder.transcribe_tokens(e.decoder, chunks)
+    let out: Vec<str> = []
+    for c in 0..clips.len() {
+        let parts: Vec<str> = []
+        for i in 0..tokens.len() {
+            if owners[i] != c { continue }
+            let text = transcribe.tokenizer.decode(e.tokenizer, tokens[i])
+            if !text.is_empty() { parts.push(text) }
+        }
+        let spaced = std.text.join(parts, " ")
+        let language = clips[c].language
+        let unspaced = language == "zh" || language == "ja" || (language == "auto" && mostly_chinese_or_japanese(spaced))
+        out.push(if unspaced { std.text.join(parts, "") } else { spaced })
+    }
+    out
+}
+
+/// Whether every sample is zero.
+priv fn is_silent(samples: [f32]) -> bool {
+    for x in samples {
+        if x != 0.0 { return false }
+    }
+    true
+}
+
+/// Whether most letters of `text` are Chinese characters or kana, which are written without spaces.
+priv fn mostly_chinese_or_japanese(text: str) -> bool {
+    let ours: u64 = 0
+    let others: u64 = 0
+    for c in text.chars() {
+        let kana = (c >= 0x3040 && c <= 0x30ff) || (c >= 0x31f0 && c <= 0x31ff) || (c >= 0xff66 && c <= 0xff9f)
+        let han = (c >= 0x3400 && c <= 0x4dbf) || (c >= 0x4e00 && c <= 0x9fff) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0x20000 && c <= 0x2fa1f)
+        if kana || han { ours += 1 } else if std.text.is_alphabetic(c) { others += 1 }
+    }
+    ours > others
+}

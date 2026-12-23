@@ -1,0 +1,118 @@
+/// Reads tensors out of a `.safetensors` file: an 8-byte header length, a JSON header giving each
+/// tensor's type, shape and byte range, then the raw values.
+namespace transcribe.weights
+
+pub struct Error {
+    pub detail: str
+}
+
+priv struct Entry {
+    kind: str
+    shape: Vec<u64>
+    from: u64
+}
+
+/// Where the values of a matrix start.
+@derive(Copy)
+pub struct Place {
+    pub at: u64
+    /// For 8-bit values, where the `F32` worth of one step of each output starts. Other values are `BF16`.
+    pub steps: Option<u64>
+}
+
+/// An open weights file. Tensors are read as they are needed, so the whole file is never in memory.
+pub linear struct File {
+    fd: std.os.Fd
+    entries: Map<str, Entry>
+}
+
+/// Opens the weights file `path`.
+pub fn open(path: str) -> File needs { std.sys.Fs } fails { Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    open_at(path, 0)?
+}
+
+/// Opens the weights that start `base` bytes into `path` and indexes the tensors, except for the
+/// unused `I64` counters.
+pub fn open_at(path: str, base: u64) -> File needs { std.sys.Fs } fails { Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let header_len = std.bytes.load_u64_le(std.sys.Fs.read_exact_at(fd, base, 8)?, 0)
+    if header_len > 100_000_000 { fail Error { detail: "$path is not a safetensors file" } }
+    let header = std.sys.Fs.read_exact_at(fd, base + 8, header_len)?
+    let entries: Map<str, Entry> = Map.new()
+    let fields = std.json.Cursor.new(header)
+    while fields.next_field()? is .Some(f) {
+        let name = std.text.from_utf8_slice(f.key_raw)?
+        if name == "__metadata__" { continue }
+        let kind = f.value.field("dtype")?.as_str()?
+        let size: u64 = match kind {
+            "BF16" => 2,
+            "I8" => 1,
+            "F32" => 4,
+            _ => continue,
+        }
+        let shape: Vec<u64> = []
+        let dims = f.value.field("shape")?
+        while dims.next_elem()? is .Some(d) { shape.push(d.as_u64()?) }
+        let span = f.value.field("data_offsets")?
+        let from = span.index(0)?.as_u64()?
+        let to = span.index(1)?.as_u64()?
+        let count: u64 = 1
+        for d in shape { count = count * d }
+        if to < from || to - from != count * size { fail Error { detail: "$name has a size that does not match its shape" } }
+        entries.insert(name, Entry { kind: kind, shape: shape, from: base + 8 + header_len + from })
+    }
+    File { fd: fd, entries: entries }
+}
+
+pub fn close(move file: File) needs { std.sys.Fs } {
+    let File { fd, entries: _ } = file
+    std.sys.Fs.close_quiet(move fd)
+}
+
+pub fn names(file: File) -> [str] {
+    file.entries.keys_view()
+}
+
+/// The `len` bytes from `at`, a position given by [[place]].
+pub fn read(file: File, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read_exact_at(file.fd, at, len)?
+}
+
+/// Where the values of `name` start, refusing any shape but `shape`.
+pub fn place(file: File, name: str, shape: [u64]) -> Place fails { Error } {
+    let e = entry(file, name, shape)?
+    Place { at: e.from, steps: if e.kind == "I8" { .Some(entry(file, "$name.steps", shape[0..1])?.from) } else { .None } }
+}
+
+/// The place of the same matrix without its first `outputs` outputs of `inputs` values each.
+pub fn skip(p: Place, outputs: u64, inputs: u64) -> Place {
+    match p.steps {
+        .Some(s) => Place { at: p.at + outputs * inputs, steps: .Some(s + 4 * outputs) },
+        .None => Place { at: p.at + 2 * outputs * inputs, steps: .None },
+    }
+}
+
+priv fn entry(file: File, name: str, shape: [u64]) -> view Entry fails { Error } {
+    let .Some(e) = file.entries.get_view(name) else { fail Error { detail: "no tensor named $name" } }
+    if !std.slice.eq(e.shape, shape) { fail Error { detail: "$name does not have the expected shape" } }
+    e
+}
+
+/// The values of the `BF16` tensor `name`, refusing any shape but `shape`.
+pub fn tensor(file: File, name: str, shape: [u64]) -> Vec<f32> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let e = entry(file, name, shape)?
+    if e.kind != "BF16" { fail Error { detail: "$name is not BF16" } }
+    let count: u64 = 1
+    for d in shape { count = count * d }
+    let raw = read(file, e.from, 2 * count)?
+    let out: Vec<f32> = Vec.filled(count, 0.0)
+    for i in 0..count { out[i] = transcribe.mat.widen(std.bytes.load_u16_le(raw, 2 * i)) }
+    out
+}
+
+/// The shape of `name`.
+pub fn shape(file: File, name: str) -> Vec<u64> fails { Error } {
+    let .Some(e) = file.entries.get_view(name) else { fail Error { detail: "no tensor named $name" } }
+    e.shape.clone()
+}

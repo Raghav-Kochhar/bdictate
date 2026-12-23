@@ -1,0 +1,31 @@
+namespace bdictate.records_tests
+
+test "times are written with leading zeros" {
+    let t = bdictate.win.LocalTime { year: 2026, month: 2, day: 3, hour: 4, minute: 5, second: 6, millisecond: 7 }
+    assert bdictate.records.id_of(t) == "20260203-040506-007"
+    assert bdictate.records.iso(t) == "2026-02-03T04:05:06.007"
+}
+
+test "a saved recording reads back as the same samples" {
+    provide { std.sys.MemFs } {
+        let audio = std.bytes.Bytes.new()
+        for x in [0u16, 16384, 0xc000, 1] { audio.push_u16_le(x) }
+        std.sys.Fs.write("a.wav", bdictate.records.wav(audio))?
+        let back = transcribe.engine.read_clip("a.wav")?
+        assert back.len() == 4
+        assert back[0] == 0.0 && back[1] == 0.5 && back[2] == -0.5
+    }
+}
+
+test "the latest transcript is the last line of the file" {
+    provide { std.sys.MemFs } {
+        for text in ["first", "caf\u{e9} \"two\"\nlines"] {
+            let line = bdictate.records.Transcript { id: "7", created: "", audio: "7.wav", audio_s: 2.794, text: text.clone(), model: "m", language: "en", inference_ms: 81 }
+            bdictate.records.append("t.jsonl", std.json.encode(line))?
+        }
+        let last = bdictate.records.latest("t.jsonl")?
+        assert last.text == "caf\u{e9} \"two\"\nlines"
+        assert last.audio_s == 2.794
+        assert std.sys.Fs.read_text("t.jsonl")?.contains("\"audio_s\":2.794,")
+    }
+}

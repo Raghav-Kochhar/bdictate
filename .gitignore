@@ -1,8 +1,9 @@
-.venv/
-__pycache__/
-.ruff_cache/
-models/
-wheels/
-data/
-*.log
-*.csv
+.blood/
+*.exe
+*.pdb
+*.lib
+*.exp
+*.obj
+/data/
+/models/
+bdictate.log

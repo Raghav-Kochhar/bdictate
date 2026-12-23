@@ -1,0 +1,288 @@
+/// The text decoder: four transformer layers that attend to the text so far and to the encoder's
+/// output. It works on several transcripts at once, because one trip through the weights in memory then
+/// serves them all.
+namespace transcribe.decoder
+
+pub const VOCAB: u64 = 16384
+priv const WIDTH: u64 = 1024
+priv const INNER: u64 = 3072
+priv const LAYERS: u64 = 4
+priv const HEADS: u64 = 8
+priv const HEAD: u64 = 128
+/// In self-attention, two query heads share each key and value head.
+priv const SHARED: u64 = 4
+/// The most tokens in one transcript, prompt included.
+pub const MAX_TOKENS: u64 = 512
+priv const END: u64 = 3
+/// Transcripts worked on at once: more would gain little speed for the memory they take.
+priv const BATCH: u64 = 16
+
+priv struct Layer {
+    self_norm: Vec<f32>
+    /// `HEADS` queries, then `SHARED` keys, then `SHARED` values.
+    qkv: transcribe.nn.Linear
+    out: transcribe.nn.Linear
+    q_norm: Vec<f32>
+    k_norm: Vec<f32>
+    cross_norm: Vec<f32>
+    cross_q: transcribe.nn.Linear
+    /// Keys, then values.
+    cross_kv: transcribe.nn.Linear
+    cross_out: transcribe.nn.Linear
+    cross_q_norm: Vec<f32>
+    cross_k_norm: Vec<f32>
+    ffn_norm: Vec<f32>
+    /// The gate, then the values it scales.
+    widen: transcribe.nn.Linear
+    down: transcribe.nn.Linear
+}
+
+pub struct Decoder {
+    /// Maps hidden states to token scores. Its columns are also the token embeddings.
+    tokens: transcribe.nn.Linear
+    bridge: transcribe.nn.Linear
+    layers: Vec<Layer>
+    norm: Vec<f32>
+    rope: transcribe.nn.Rope
+}
+
+pub fn load(file: transcribe.weights.File) -> Decoder needs { std.sys.Fs, std.tasks.Tasks } fails { transcribe.weights.Error, std.sys.IoError } {
+    let root = "transf_decoder._decoder"
+    let layers: Vec<Layer> = []
+    for i in 0..LAYERS {
+        let b = "$root.layers.$i"
+        let q = transcribe.weights.place(file, "$b.self_attention.q_proj.weight", [WIDTH, WIDTH])?
+        let k = transcribe.weights.place(file, "$b.self_attention.k_proj.weight", [SHARED * HEAD, WIDTH])?
+        let v = transcribe.weights.place(file, "$b.self_attention.v_proj.weight", [SHARED * HEAD, WIDTH])?
+        layers.push(Layer {
+            self_norm: transcribe.weights.tensor(file, "$b.self_norm.weight", [WIDTH])?
+            qkv: transcribe.nn.Linear {
+                weight: transcribe.quant.pack_file(WIDTH, SHARED * HEAD, file, [q, transcribe.weights.skip(q, SHARED * HEAD, WIDTH), k, v])?
+                bias: []
+            }
+            out: transcribe.nn.linear(file, "$b.self_attention.o_proj", [WIDTH, WIDTH], false)?
+            q_norm: transcribe.weights.tensor(file, "$b.self_attention.q_norm.weight", [HEAD])?
+            k_norm: transcribe.weights.tensor(file, "$b.self_attention.k_norm.weight", [HEAD])?
+            cross_norm: transcribe.weights.tensor(file, "$b.cross_norm.weight", [WIDTH])?
+            cross_q: transcribe.nn.linear(file, "$b.cross_attention.q_proj", [WIDTH, WIDTH], false)?
+            cross_kv: transcribe.nn.joined(file, ["$b.cross_attention.k_proj", "$b.cross_attention.v_proj"], [WIDTH, WIDTH], false)?
+            cross_out: transcribe.nn.linear(file, "$b.cross_attention.o_proj", [WIDTH, WIDTH], false)?
+            cross_q_norm: transcribe.weights.tensor(file, "$b.cross_attention.q_norm.weight", [HEAD])?
+            cross_k_norm: transcribe.weights.tensor(file, "$b.cross_attention.k_norm.weight", [HEAD])?
+            ffn_norm: transcribe.weights.tensor(file, "$b.ffn_norm.weight", [WIDTH])?
+            widen: transcribe.nn.joined(file, ["$b.ffn.gate_proj", "$b.ffn.up_proj"], [INNER, WIDTH], false)?
+            down: transcribe.nn.linear(file, "$b.ffn.down_proj", [WIDTH, INNER], false)?
+        })
+    }
+    Decoder {
+        tokens: transcribe.nn.linear(file, "$root.embedding.token_embedding", [VOCAB, WIDTH], false)?
+        bridge: transcribe.nn.linear(file, "$root.encoder_bridge", [WIDTH, transcribe.encoder.WIDTH], false)?
+        layers: layers
+        norm: transcribe.weights.tensor(file, "$root.final_norm.weight", [WIDTH])?
+        rope: transcribe.nn.rope(HEAD, MAX_TOKENS)
+    }
+}
+
+/// One head's view of the audio.
+priv struct Head {
+    /// Turns a query into a score for each row of audio.
+    keys: transcribe.quant.Weights
+    /// Turns a share for each row into a mix of their values.
+    values: transcribe.quant.Weights
+}
+
+/// What the decoder remembers about one chunk of audio and the text produced for it so far.
+pub struct State {
+    /// For each layer, a row of `SHARED` keys and then `SHARED` values for each token so far.
+    past: Vec<Vec<f32>>
+    /// `HEADS` heads for each layer.
+    audio: Vec<Head>
+    /// Rows of audio.
+    rows: u64
+    /// Tokens so far.
+    length: u64
+}
+
+/// Prepares to transcribe the audio whose encoder output is `encoded`.
+pub fn start(d: Decoder, encoded: [f32]) -> State needs { std.tasks.Tasks } {
+    let rows = encoded.len() / transcribe.encoder.WIDTH
+    let x: Vec<f32> = Vec.filled(rows * WIDTH, 0.0)
+    transcribe.nn.par_apply(d.bridge, rows, encoded, mut x)
+    let past: Vec<Vec<f32>> = []
+    let kv: Vec<f32> = Vec.filled(LAYERS * rows * 2 * WIDTH, 0.0)
+    for i in 0..LAYERS {
+        let all = kv.items.slice_mut(i * rows * 2 * WIDTH, (i + 1) * rows * 2 * WIDTH)
+        transcribe.nn.par_apply(d.layers[i].cross_kv, rows, x, mut all)
+        for r in 0..rows { transcribe.nn.rms_scale(d.layers[i].cross_k_norm, mut all[r * 2 * WIDTH..(2 * r + 1) * WIDTH]) }
+        past.push([])
+    }
+    let audio = std.tasks.par_map(Vec.from_fn(LAYERS * HEADS) { j => j }) { j =>
+        let all: [f32] = kv.view_of()[j / HEADS * rows * 2 * WIDTH..(j / HEADS + 1) * rows * 2 * WIDTH]
+        let h = j % HEADS
+        Head {
+            keys: transcribe.quant.pack(HEAD, rows, all[h * HEAD..all.len()], 2 * WIDTH, 1)
+            values: transcribe.quant.pack(rows, HEAD, all[WIDTH + h * HEAD..all.len()], 1, 2 * WIDTH)
+        }
+    }
+    State { past: past, audio: audio, rows: rows, length: 0 }
+}
+
+/// Mixes the values of the audio by how well their keys match `query`.
+priv fn mix_audio(query: [f32], head: Head, rows: u64, mut out: [f32]) {
+    let scores: Vec<f32> = Vec.filled(head.keys.n, 0.0)
+    transcribe.quant.mul(1, query, head.keys, mut scores)
+    weigh(mut scores.items.slice_mut(0, rows))
+    transcribe.quant.mul(1, scores.view_of()[0..rows], head.values, mut out)
+}
+
+/// The same for the first `rows` tokens of `past`, with the keys and values of head `h`.
+priv fn mix_past(query: [f32], past: [f32], h: u64, rows: u64, mut out: [f32]) {
+    let row = 2 * SHARED * HEAD
+    let scores: Vec<f32> = Vec.with_capacity<f32>(rows)
+    for r in 0..rows { scores.push(transcribe.nn.dot(query, past[r * row + h * HEAD..r * row + (h + 1) * HEAD])) }
+    weigh(mut scores)
+    for x in mut out { x = 0.0 }
+    for r in 0..rows {
+        let from = r * row + (SHARED + h) * HEAD
+        transcribe.nn.add_scaled(mut out, past[from..from + HEAD], scores[r])
+    }
+}
+
+/// Turns the products of a query with some keys into shares that sum to 1.
+priv fn weigh(mut scores: [f32]) {
+    let scale = 1.0 / HEAD.to_f32().sqrt()
+    for s in mut scores { s = s * scale }
+    transcribe.nn.softmax(mut scores)
+}
+
+/// Where a token goes: which transcript, and how far into it.
+@derive(Copy)
+priv struct Place {
+    which: u64
+    at: u64
+}
+
+/// Continues each transcript `states[i]` with `tokens[i]`, of which there is at least one, and returns
+/// `VOCAB` scores for each transcript's next token.
+pub fn step(d: Decoder, mut states: Vec<State>, tokens: Vec<Vec<u64>>) -> Vec<f32> needs { std.tasks.Tasks } requires states.len() == tokens.len() {
+    let places: Vec<Place> = []
+    let ids: Vec<u64> = []
+    for i in 0..tokens.len() {
+        for t in tokens[i] {
+            places.push(Place { which: i, at: states[i].length })
+            ids.push(t)
+            states[i].length += 1
+        }
+    }
+    let m = places.len()
+    let h: Vec<f32> = Vec.filled(m * WIDTH, 0.0)
+    let x: Vec<f32> = Vec.filled(m * WIDTH, 0.0)
+    let q: Vec<f32> = Vec.filled(m * WIDTH, 0.0)
+    let mixed: Vec<f32> = Vec.filled(m * WIDTH, 0.0)
+    let qkv: Vec<f32> = Vec.filled(m * 2 * WIDTH, 0.0)
+    let wide: Vec<f32> = Vec.filled(m * 2 * INNER, 0.0)
+    let inner: Vec<f32> = Vec.filled(m * INNER, 0.0)
+    for r in 0..m { transcribe.quant.output(d.tokens.weight, ids[r], mut h.items.slice_mut(r * WIDTH, (r + 1) * WIDTH)) }
+    for i in 0..LAYERS {
+        transcribe.nn.rms_norm(d.layers[i].self_norm, h, mut x)
+        transcribe.nn.par_apply(d.layers[i].qkv, m, x, mut qkv)
+        for r in 0..m {
+            let row = qkv.items.slice_mut(r * 2 * WIDTH, (r + 1) * 2 * WIDTH)
+            transcribe.nn.rms_scale(d.layers[i].q_norm, mut row[0..WIDTH])
+            transcribe.nn.rms_scale(d.layers[i].k_norm, mut row[WIDTH..WIDTH + SHARED * HEAD])
+            for j in 0..HEADS + SHARED { transcribe.nn.rotate(d.rope, places[r].at, mut row[j * HEAD..(j + 1) * HEAD]) }
+            for y in row[WIDTH..2 * WIDTH] { states[places[r].which].past[i].push(y) }
+        }
+        // So little work that sharing it out only pays with several rows.
+        std.tasks.par_for_chunks_mut(mut mixed, WIDTH) { r, mut part =>
+            let p = places[r]
+            for h in 0..HEADS {
+                let query: [f32] = qkv.view_of()[r * 2 * WIDTH + h * HEAD..r * 2 * WIDTH + (h + 1) * HEAD]
+                // Two query heads in a row use the same keys and values.
+                mix_past(query, states[p.which].past[i], h / (HEADS / SHARED), p.at + 1, mut part[h * HEAD..(h + 1) * HEAD])
+            }
+        }
+        transcribe.nn.par_apply(d.layers[i].out, m, mixed, mut x)
+        transcribe.nn.add_scaled(mut h, x, 1.0)
+
+        transcribe.nn.rms_norm(d.layers[i].cross_norm, h, mut x)
+        transcribe.nn.par_apply(d.layers[i].cross_q, m, x, mut q)
+        transcribe.nn.rms_scale(d.layers[i].cross_q_norm, mut q)
+        std.tasks.par_for_chunks_mut(mut mixed, HEAD) { j, mut part =>
+            let which = places[j / HEADS].which
+            mix_audio(q.view_of()[j * HEAD..(j + 1) * HEAD], states[which].audio[i * HEADS + j % HEADS], states[which].rows, mut part)
+        }
+        transcribe.nn.par_apply(d.layers[i].cross_out, m, mixed, mut x)
+        transcribe.nn.add_scaled(mut h, x, 1.0)
+
+        transcribe.nn.rms_norm(d.layers[i].ffn_norm, h, mut x)
+        transcribe.nn.par_apply(d.layers[i].widen, m, x, mut wide)
+        transcribe.nn.swiglu(INNER, wide, mut inner)
+        transcribe.nn.par_apply(d.layers[i].down, m, inner, mut x)
+        transcribe.nn.add_scaled(mut h, x, 1.0)
+    }
+    // Only the last token of each transcript needs scores.
+    let last: Vec<f32> = Vec.with_capacity<f32>(states.len() * WIDTH)
+    for r in 0..m {
+        if r + 1 == m || places[r + 1].which != places[r].which {
+            for y in h.view_of()[r * WIDTH..(r + 1) * WIDTH] { last.push(y) }
+        }
+    }
+    let ends: Vec<f32> = Vec.filled(last.len(), 0.0)
+    transcribe.nn.rms_norm(d.norm, last, mut ends)
+    let scores: Vec<f32> = Vec.filled(states.len() * VOCAB, 0.0)
+    transcribe.nn.par_apply(d.tokens, states.len(), ends, mut scores)
+    scores
+}
+
+/// One stretch of audio to transcribe.
+pub struct Chunk {
+    /// The encoder's output.
+    pub encoded: Vec<f32>
+    pub prompt: Vec<u64>
+}
+
+/// The most likely tokens for each chunk, taking the best next token each time until the end token.
+/// Up to `BATCH` chunks are worked on at once, and the next one starts as soon as one is finished.
+pub fn transcribe_tokens(d: Decoder, chunks: [Chunk]) -> Vec<Vec<u64>> needs { std.tasks.Tasks } {
+    let out: Vec<Vec<u64>> = Vec.filled(chunks.len(), [])
+    let states: Vec<State> = []
+    let tokens: Vec<Vec<u64>> = []
+    // Which chunk each state belongs to.
+    let owners: Vec<u64> = []
+    let started: u64 = 0
+    loop {
+        while started < chunks.len() && states.len() < BATCH {
+            states.push(start(d, chunks[started].encoded))
+            tokens.push(chunks[started].prompt.clone())
+            owners.push(started)
+            started += 1
+        }
+        if states.is_empty() { break }
+        let scores = step(d, mut states, tokens)
+        // Backwards, so that removing one leaves the numbers of those still to come unchanged.
+        let i = states.len()
+        while i > 0 {
+            i -= 1
+            let best = largest(scores.view_of()[i * VOCAB..(i + 1) * VOCAB])
+            if best != END { out[owners[i]].push(best) }
+            if best == END || states[i].length == MAX_TOKENS {
+                let _ = states.try_remove(i)
+                let _ = tokens.try_remove(i)
+                let _ = owners.try_remove(i)
+            } else {
+                tokens[i] = [best]
+            }
+        }
+    }
+    out
+}
+
+/// The position of the first of the largest values in `x`.
+priv fn largest(x: [f32]) -> u64 {
+    let best: u64 = 0
+    for i in 1..x.len() {
+        if x[i] > x[best] { best = i }
+    }
+    best
+}

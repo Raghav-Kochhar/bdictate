@@ -1,0 +1,157 @@
+/// The Windows functions the program calls. Handles and addresses are plain `u64` values.
+namespace bdictate.win
+
+/// Something Windows refused to do.
+pub struct Error {
+    pub detail: str
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Message {
+    pub window: u64 = 0
+    pub kind: u32 = 0
+    pub wparam: u64 = 0
+    pub lparam: u64 = 0
+    pub time: u32 = 0
+    pub x: i32 = 0
+    pub y: i32 = 0
+}
+
+@repr(C)
+@derive(Copy)
+pub struct LocalTime {
+    pub year: u16 = 0
+    pub month: u16 = 0
+    pub weekday: u16 = 0
+    pub day: u16 = 0
+    pub hour: u16 = 0
+    pub minute: u16 = 0
+    pub second: u16 = 0
+    pub millisecond: u16 = 0
+}
+
+/// `INPUT` for a key, padded to the size of the largest kind of input.
+@repr(C)
+@derive(Copy)
+pub struct KeyInput {
+    pub kind: u32
+    pub gap: u32 = 0
+    pub key: u16
+    pub scan: u16 = 0
+    pub flags: u32
+    pub time: u32 = 0
+    pub extra: u64 = 0
+    pub padding: u64 = 0
+}
+
+/// `WAVEFORMATEX`.
+@repr(C)
+@derive(Copy)
+pub struct WaveFormat {
+    pub tag: u16
+    pub channels: u16
+    pub rate: u32
+    pub bytes_per_second: u32
+    pub frame_bytes: u16
+    pub bits: u16
+    pub extra: u16
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Pair {
+    pub x: i32
+    pub y: i32
+}
+
+/// `BITMAPINFOHEADER`.
+@repr(C)
+@derive(Copy)
+pub struct BitmapHeader {
+    pub size: u32 = 40
+    pub width: i32
+    pub height: i32
+    pub planes: u16 = 1
+    pub bits: u16 = 32
+    pub compression: u32 = 0
+    pub image_bytes: u32 = 0
+    pub x_density: i32 = 0
+    pub y_density: i32 = 0
+    pub used: u32 = 0
+    pub important: u32 = 0
+}
+
+pub shareable extern service Win {
+    fn register_hotkey(window: u64, id: i32, modifiers: u32, key: u32) -> i32 = "RegisterHotKey"
+    fn set_timer(window: u64, id: u64, ms: u32, callback: u64) -> u64 = "SetTimer"
+    fn get_message(mut m: Message, window: u64, low: u32, high: u32) -> i32 = "GetMessageW"
+    fn peek_message(mut m: Message, window: u64, low: u32, high: u32, remove: u32) -> i32 = "PeekMessageW"
+    fn dispatch_message(m: Message) -> i64 = "DispatchMessageW"
+    fn message_box(window: u64, @ptr text: [u16], @ptr title: [u16], kind: u32) -> i32 = "MessageBoxW"
+
+    fn key_state(key: i32) -> i16 = "GetAsyncKeyState"
+    fn send_input(count: u32, @ptr inputs: [KeyInput], size: i32) -> u32 = "SendInput"
+    fn beep(frequency: u32, ms: u32) -> i32 = "Beep"
+
+    fn open_clipboard(window: u64) -> i32 = "OpenClipboard"
+    fn close_clipboard() -> i32 = "CloseClipboard"
+    fn empty_clipboard() -> i32 = "EmptyClipboard"
+    fn get_clipboard(format: u32) -> u64 = "GetClipboardData"
+    fn set_clipboard(format: u32, memory: u64) -> u64 = "SetClipboardData"
+    fn clipboard_sequence() -> u32 = "GetClipboardSequenceNumber"
+    fn register_format(@ptr name: [u16]) -> u32 = "RegisterClipboardFormatW"
+
+    fn alloc(flags: u32, bytes: u64) -> u64 = "GlobalAlloc"
+    fn lock(memory: u64) -> u64 = "GlobalLock"
+    fn unlock(memory: u64) -> i32 = "GlobalUnlock"
+    fn copy_in(to: u64, @ptr from: [u8], bytes: u64) = "RtlMoveMemory"
+    fn copy_out(@ptr mut to: [u8], from: u64, bytes: u64) = "RtlMoveMemory"
+    fn text_len(text: u64) -> i32 = "lstrlenW"
+
+    fn create_window(extended: u32, @ptr class: [u16], title: u64, style: u32, x: i32, y: i32, width: i32, height: i32, parent: u64, menu: u64, instance: u64, extra: u64) -> u64 = "CreateWindowExW"
+    fn show_window(window: u64, how: i32) -> i32 = "ShowWindow"
+    fn screen_metric(which: i32) -> i32 = "GetSystemMetrics"
+    fn screen_dpi() -> u32 = "GetDpiForSystem"
+    fn window_context(window: u64) -> u64 = "GetDC"
+    fn create_context(like: u64) -> u64 = "CreateCompatibleDC"
+    fn create_bitmap(context: u64, header: BitmapHeader, usage: u32, mut bits: u64, section: u64, offset: u32) -> u64 = "CreateDIBSection"
+    fn select_object(context: u64, object: u64) -> u64 = "SelectObject"
+    fn delete_object(object: u64) -> i32 = "DeleteObject"
+    fn update_layered(window: u64, screen: u64, at: Pair, size: Pair, source: u64, from: Pair, key: u32, mut blend: u32, flags: u32) -> i32 = "UpdateLayeredWindow"
+
+    fn wave_open(mut device: u64, id: u32, format: WaveFormat, callback: u64, instance: u64, flags: u32) -> u32 = "waveInOpen"
+    fn wave_prepare(device: u64, header: u64, size: u32) -> u32 = "waveInPrepareHeader"
+    fn wave_unprepare(device: u64, header: u64, size: u32) -> u32 = "waveInUnprepareHeader"
+    fn wave_add(device: u64, header: u64, size: u32) -> u32 = "waveInAddBuffer"
+    fn wave_start(device: u64) -> u32 = "waveInStart"
+    fn wave_reset(device: u64) -> u32 = "waveInReset"
+    fn wave_close(device: u64) -> u32 = "waveInClose"
+
+    fn local_time(mut t: LocalTime) = "GetLocalTime"
+    fn ticks() -> u64 = "GetTickCount64"
+    fn sleep(ms: u32) = "Sleep"
+    fn last_error() -> u32 = "GetLastError"
+    fn module_path(module: u64, @ptr mut path: [u16], units: u32) -> u32 = "GetModuleFileNameW"
+}
+
+/// Fails with what was being attempted and the Windows error code.
+pub fn refuse(what: str) needs { Win } fails { Error } {
+    let code = Win.last_error()
+    fail Error { detail: "could not $what (Windows error $code)" }
+}
+
+/// The full path of the running program.
+pub fn program_path() -> str needs { Win } fails { Error } {
+    let units: Vec<u16> = Vec.filled(32768, 0)
+    let len = Win.module_path(0, mut units, 32768).to_u64()
+    if len == 0 || len >= 32768 { refuse("find the program's own path")? }
+    std.sys.utf16_slice_to_utf8(units[0..len]) catch { std.sys.Utf16Invalid { .. } => fail Error { detail: "the program's path is not valid text" } }
+}
+
+/// Copies `len` bytes out of memory that Windows owns.
+pub fn bytes_at(address: u64, len: u64) -> Vec<u8> needs { Win } {
+    let out: Vec<u8> = Vec.filled(len, 0)
+    Win.copy_out(mut out, address, len)
+    out
+}

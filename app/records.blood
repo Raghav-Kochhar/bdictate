@@ -1,0 +1,78 @@
+/// What is kept of each dictation: the sound, the transcript, and the corrections.
+namespace bdictate.records
+
+@derive(std.Json)
+pub struct Transcript {
+    pub id: str
+    pub created: str
+    pub audio: str
+    pub audio_s: f64
+    pub text: str
+    pub model: str
+    pub language: str
+    pub inference_ms: u64
+}
+
+@derive(std.Json)
+pub struct Correction {
+    pub id: str
+    pub audio: str
+    pub text: str
+    pub original: str
+    pub corrected: str
+}
+
+/// The time `t` as an identifier, such as `20261220-170610-976`.
+pub fn id_of(t: bdictate.win.LocalTime) -> str {
+    "${digits(t.year, 4)}${digits(t.month, 2)}${digits(t.day, 2)}-${digits(t.hour, 2)}${digits(t.minute, 2)}${digits(t.second, 2)}-${digits(t.millisecond, 3)}"
+}
+
+/// The time `t` in ISO form, such as `2026-12-20T17:06:10.976`.
+pub fn iso(t: bdictate.win.LocalTime) -> str {
+    "${digits(t.year, 4)}-${digits(t.month, 2)}-${digits(t.day, 2)}T${digits(t.hour, 2)}:${digits(t.minute, 2)}:${digits(t.second, 2)}.${digits(t.millisecond, 3)}"
+}
+
+priv fn digits(x: u16, width: u64) -> str {
+    let out = ""
+    std.text.push_u64_pad_start(mut out, x.to_u64(), width, std.text.Char('0'))
+    out
+}
+
+pub fn now() -> bdictate.win.LocalTime needs { bdictate.win.Win } {
+    let t = bdictate.win.LocalTime {}
+    bdictate.win.Win.local_time(mut t)
+    t
+}
+
+/// A WAV file holding `audio`, 16-bit mono samples.
+pub fn wav(audio: [u8]) -> Vec<u8> {
+    let rate = bdictate.microphone.RATE
+    let out = std.bytes.Bytes.with_capacity(44 + audio.len())
+    out.push_str("RIFF")
+    out.push_u32_le((36 + audio.len()).to_u32())
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(1)
+    out.push_u32_le(rate)
+    out.push_u32_le(2 * rate)
+    out.push_u16_le(2)
+    out.push_u16_le(16)
+    out.push_str("data")
+    out.push_u32_le(audio.len().to_u32())
+    out.push_bytes(audio)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Adds `line` to the end of the file `path`.
+pub fn append(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, "$line\n")?
+}
+
+/// The latest transcript in the file `path`.
+pub fn latest(path: str) -> Transcript needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let lines = std.sys.Fs.read_text(path)?.trim().lines()
+    std.json.decode<Transcript>(lines[lines.len() - 1])?
+}

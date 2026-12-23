@@ -1,0 +1,30 @@
+namespace bdictate.bundle_tests
+
+/// The parts of a Windows program that packing looks at.
+priv fn program() -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(0x100, 0)
+    out[0x3c] = 0x40
+    out[0x40] = 0x50
+    out[0x41] = 0x45
+    out[0x9c] = 3
+    out
+}
+
+test "a packed program holds the model and opens no console" {
+    provide { std.sys.MemFs } {
+        let packed = bdictate.bundle.pack(program(), std.bytes.of_str("{words}"), std.bytes.of_str("weights"))?
+        assert packed[0x9c] == 2
+        std.sys.Fs.write("app.exe", packed)?
+        let (tokenizer, weights) = bdictate.bundle.find("app.exe")?
+        assert std.text.from_utf8(tokenizer)? == "{words}"
+        assert std.text.from_utf8_slice(packed[weights..weights + 7])? == "weights"
+    }
+}
+
+test "a program without a model is refused" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("app.exe", program())?
+        let found = try { bdictate.bundle.find("app.exe")?; true } catch { bdictate.bundle.Error { .. } => false, _ => ? }
+        assert !found
+    }
+}

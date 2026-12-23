@@ -1,0 +1,295 @@
+/// Hotkey dictation for Windows. Hold or tap the hotkey, speak, and the transcript is pasted into the
+/// focused window. The speech model runs on the CPU, inside this program.
+namespace bdictate
+
+priv const USAGE: str = """
+usage: bdictate [--hotkey ctrl+space] [--correct-hotkey ctrl+alt+c] [--language en] [--data FOLDER] [--model FOLDER]
+       bdictate pack MODEL_FOLDER OUT.exe
+"""
+
+/// Pasted for a recording in which the model hears nothing.
+priv const NO_SPEECH: str = "[no speech detected]"
+priv const MODEL: str = "cohere-transcribe-2.0-nano-8bit"
+/// A tap-started recording that was forgotten stops by itself.
+priv const LONGEST_MS: u64 = 600_000
+/// Held at least this long, the hotkey stops the recording when it is released.
+priv const HOLD_MS: u64 = 400
+
+priv const DICTATE: i32 = 1
+priv const CORRECT: i32 = 2
+
+/// Window messages.
+priv const TIMER: u32 = 0x113
+priv const HOTKEY: u32 = 0x312
+
+/// A command line that makes no sense.
+priv struct Misused {
+    detail: str
+}
+
+priv struct Options {
+    hotkey: str = "ctrl+space"
+    correct_hotkey: str = "ctrl+alt+c"
+    language: str = "en"
+    /// Where recordings, transcripts and the log are kept.
+    data: str
+    /// A folder with a model to use instead of the one inside the program.
+    model: Option<str> = .None
+}
+
+/// Work for the thread that runs the model.
+priv enum Job {
+    Transcribe { time: bdictate.win.LocalTime, audio: Vec<u8> },
+    Correct,
+}
+
+/// What the working thread tells the one that shows the glow. Times are in `Win.ticks`.
+priv struct Progress {
+    waiting: Atomic<u64>
+    saved_at: Atomic<u64>
+    failed_at: Atomic<u64>
+}
+
+priv fn parse_options(args: [str], program: str) -> Options fails { Misused } {
+    let folder = std.path.parent(program) catch { NotFound { .. } => "." }
+    let o = Options { data: std.path.join(folder, "data") }
+    let i: u64 = 0
+    while i < args.len() {
+        if i + 1 == args.len() { fail Misused { detail: "no value for ${args[i]}" } }
+        let value = args[i + 1].clone()
+        match args[i] {
+            "--hotkey" => { o.hotkey = value }
+            "--correct-hotkey" => { o.correct_hotkey = value }
+            "--language" => { o.language = value }
+            "--data" => { o.data = value }
+            "--model" => { o.model = .Some(value) }
+            _ => fail Misused { detail: "unknown option ${args[i]}" },
+        }
+        i += 2
+    }
+    o
+}
+
+priv fn log(o: Options, line: str) needs { bdictate.win.Win, std.sys.Fs } {
+    // There is nowhere to report that the log itself cannot be written.
+    let _ = try bdictate.records.append("${o.data}/bdictate.log", "${bdictate.records.iso(bdictate.records.now())} $line")
+}
+
+/// Transcribes a recording, keeps it, and pastes the text.
+priv fn transcribe_one(o: Options, engine: transcribe.engine.Engine, time: bdictate.win.LocalTime, audio: [u8]) needs { bdictate.win.Win, std.sys.Fs, std.tasks.Tasks } fails { bdictate.win.Error, transcribe.tokenizer.Error, std.sys.IoError } {
+    let id = bdictate.records.id_of(time)
+    // Saved first, so that no later failure can lose the recording.
+    std.sys.Fs.write("${o.data}/$id.wav", bdictate.records.wav(audio))?
+    let start = bdictate.win.Win.ticks()
+    let count = audio.len() / 2
+    let samples: Vec<f32> = Vec.with_capacity(count)
+    for i in 0..count { samples.push(std.bytes.load_i16_le(audio, 2 * i).to_f32() / 32768.0) }
+    let texts = transcribe.engine.run(engine, [transcribe.engine.Clip { samples: samples, language: o.language.clone() }], "verbatim")?
+    let text = texts[0]
+    let took = bdictate.win.Win.ticks() - start
+    let line = bdictate.records.Transcript {
+        id: id.clone()
+        created: bdictate.records.iso(time)
+        audio: "$id.wav"
+        audio_s: (count / 16).to_f64() / 1000.0
+        text: text.clone()
+        model: MODEL
+        language: o.language.clone()
+        inference_ms: took
+    }
+    // Saved before the paste, which can fail if another program holds the clipboard.
+    bdictate.records.append("${o.data}/transcripts.jsonl", std.json.encode(line))?
+    log(o, "$id: ${count / 16} ms of audio -> ${text.len()} bytes of text in $took ms")
+    bdictate.clipboard.set(if text.is_empty() { NO_SPEECH } else { text }, true)?
+    bdictate.keyboard.press_ctrl(bdictate.keyboard.KEY_V, 0)?
+}
+
+/// Saves the selected text as the right transcript of the latest dictation.
+priv fn correct(o: Options, p: Progress) needs { bdictate.win.Win, std.sys.Fs } fails { bdictate.win.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = bdictate.clipboard.selection()?.trim()
+    if text.is_empty() { fail bdictate.win.Error { detail: "no text is selected to save as a correction" } }
+    let last = bdictate.records.latest("${o.data}/transcripts.jsonl")?
+    let line = bdictate.records.Correction {
+        id: last.id.clone()
+        audio: last.audio.clone()
+        text: text
+        original: last.text.clone()
+        corrected: bdictate.records.iso(bdictate.records.now())
+    }
+    bdictate.records.append("${o.data}/corrections.jsonl", std.json.encode(line))?
+    p.saved_at.store(bdictate.win.Win.ticks(), .SeqCst)
+    log(o, "correction saved for ${last.id}")
+    let _ = bdictate.win.Win.beep(660, 70)
+}
+
+priv fn report(o: Options, p: Progress, what: str) needs { bdictate.win.Win, std.sys.Fs } {
+    p.failed_at.store(bdictate.win.Win.ticks(), .SeqCst)
+    log(o, "error: $what")
+}
+
+/// Does the jobs one after another until the channel closes.
+priv fn work(o: Options, engine: transcribe.engine.Engine, jobs: std.sync.Channel<Job>, p: Progress) needs { bdictate.win.Win, std.sys.Fs, std.tasks.Tasks } {
+    while true {
+        let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
+        try {
+            match job {
+                .Transcribe { time, audio } => transcribe_one(o, engine, time, audio)?,
+                .Correct => correct(o, p)?,
+            }
+        } catch {
+            bdictate.win.Error { detail } => report(o, p, detail),
+            transcribe.tokenizer.Error { detail } => report(o, p, detail),
+            std.sys.IoError { path, .. } => report(o, p, "could not read or write $path"),
+            std.Malformed { .. } | std.json.Bad { .. } => report(o, p, "the latest line of transcripts.jsonl is damaged"),
+        }
+        let _ = p.waiting.fetch_sub(1, .SeqCst)
+    }
+}
+
+priv fn send(jobs: std.sync.Channel<Job>, p: Progress, move job: Job) {
+    let _ = p.waiting.fetch_add(1, .SeqCst)
+    // The channel has no size limit and closes only after the last job.
+    let _ = jobs.try_send(move job)
+}
+
+/// Stops recording and passes the sound on.
+priv fn finish(mut mic: bdictate.microphone.Microphone, jobs: std.sync.Channel<Job>, p: Progress) needs { bdictate.win.Win } {
+    bdictate.microphone.stop(mut mic)
+    send(jobs, p, .Transcribe { time: bdictate.records.now(), audio: std.mem.take(mut mic.audio) })
+    let _ = bdictate.win.Win.beep(440, 70)
+}
+
+priv fn glow_state(mic: bdictate.microphone.Microphone, p: Progress) -> bdictate.glow.State needs { bdictate.win.Win } {
+    let now = bdictate.win.Win.ticks()
+    let saved = p.saved_at.load(.SeqCst)
+    let failed = p.failed_at.load(.SeqCst)
+    if bdictate.microphone.is_recording(mic) && mic.audio.len() > 0 {
+        .Recording
+    } else if p.waiting.load(.SeqCst) > 0 {
+        .Transcribing
+    } else if saved > 0 && now < saved + 1500 {
+        .Saved
+    } else if failed > 0 && now < failed + 3000 {
+        .Failed
+    } else {
+        .Hidden
+    }
+}
+
+/// Reacts to the hotkeys for as long as the program runs.
+priv fn listen(o: Options, hotkey: bdictate.keyboard.Hotkey, jobs: std.sync.Channel<Job>, p: Progress) needs { bdictate.win.Win, std.sys.Fs } fails { bdictate.win.Error } {
+    let mic = bdictate.microphone.new()?
+    let glow = bdictate.glow.new()?
+    // Windows reports only the press of a hotkey, so a timer watches for its release.
+    let _ = bdictate.win.Win.set_timer(0, 0, 25, 0)
+    let m = bdictate.win.Message {}
+    // Presses made while the model was loading would start a recording nobody expects.
+    while bdictate.win.Win.peek_message(mut m, 0, HOTKEY, HOTKEY, 1) != 0 {}
+    log(o, "ready: hold ${o.hotkey} to dictate, or tap it to start and stop; ${o.correct_hotkey} saves a correction")
+    let started_at: u64 = 0
+    // Whether the press that started the recording may still be held.
+    let holding = false
+    while bdictate.win.Win.get_message(mut m, 0, 0, 0) > 0 {
+        try {
+            if m.kind == HOTKEY && m.wparam == CORRECT.to_u64() {
+                send(jobs, p, .Correct)
+            } else if m.kind == HOTKEY {
+                if bdictate.microphone.is_recording(mic) {
+                    holding = false
+                    finish(mut mic, jobs, p)
+                } else {
+                    bdictate.microphone.start(mut mic)?
+                    started_at = bdictate.win.Win.ticks()
+                    holding = true
+                }
+            } else if m.kind == TIMER && m.window == 0 {
+                tick(mut mic, hotkey, jobs, p, started_at, mut holding)?
+                bdictate.glow.show(mut glow, glow_state(mic, p))?
+            } else {
+                let _ = bdictate.win.Win.dispatch_message(m)
+            }
+        } catch {
+            bdictate.win.Error { detail } => report(o, p, detail),
+        }
+    }
+}
+
+/// Collects sound, and stops the recording when it is time.
+priv fn tick(mut mic: bdictate.microphone.Microphone, hotkey: bdictate.keyboard.Hotkey, jobs: std.sync.Channel<Job>, p: Progress, started_at: u64, mut holding: bool) needs { bdictate.win.Win } fails { bdictate.win.Error } {
+    if !bdictate.microphone.is_recording(mic) { return }
+    let silent = mic.audio.is_empty()
+    bdictate.microphone.poll(mut mic) catch {
+        bdictate.win.Error { detail } => {
+            finish(mut mic, jobs, p)
+            fail bdictate.win.Error { detail: detail }
+        }
+    }
+    // Only now: a Bluetooth headset sends its first sound about a second after the start.
+    if silent && !mic.audio.is_empty() { let _ = bdictate.win.Win.beep(880, 70) }
+    let lasted = bdictate.win.Win.ticks() - started_at
+    // Letting go of a modifier counts too: Space alone would then repeat into the focused window.
+    let released = holding && !bdictate.keyboard.is_held(hotkey)
+    if released { holding = false }
+    if released && lasted >= HOLD_MS || lasted > LONGEST_MS { finish(mut mic, jobs, p) }
+}
+
+/// Runs the dictation service. Returns only if it cannot start.
+priv fn serve(o: Options, program: str) needs { bdictate.win.Win, std.sys.Fs, std.tasks.Tasks } fails { bdictate.keyboard.Unknown, bdictate.win.Error, bdictate.bundle.Error, transcribe.weights.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    std.sys.Fs.make_dir_all(o.data)?
+    let hotkey = register(DICTATE, o.hotkey)?
+    let _ = register(CORRECT, o.correct_hotkey)?
+    let start = bdictate.win.Win.ticks()
+    let engine = match o.model {
+        .Some(folder) => transcribe.engine.load(folder)?,
+        .None => bdictate.bundle.load(program)?,
+    }
+    log(o, "loaded the model in ${bdictate.win.Win.ticks() - start} ms")
+    let p = Progress { waiting: Atomic.new(0), saved_at: Atomic.new(0), failed_at: Atomic.new(0) }
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move jobs)
+    scope {
+        let worker = fork { work(o, engine, jobs, p) }
+        let ended = try listen(o, hotkey, jobs, p)
+        std.sync.Channel.close(jobs)
+        std.tasks.Task.join_ok(move worker)
+        ended?
+    }
+}
+
+/// Also keeps a second copy of the program from starting: the hotkey is already taken.
+priv fn register(id: i32, text: str) -> bdictate.keyboard.Hotkey needs { bdictate.win.Win } fails { bdictate.keyboard.Unknown, bdictate.win.Error } {
+    let hotkey = bdictate.keyboard.parse(text)?
+    // 0x4000: holding the hotkey does not repeat it.
+    if bdictate.win.Win.register_hotkey(0, id, hotkey.modifiers | 0x4000, hotkey.key) == 0 {
+        bdictate.win.refuse("use the hotkey $text; another program, or another copy of this one, may have it")?
+    }
+    hotkey
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let args = std.os.args()
+    provide { std.tasks.PoolTasks, bdictate.win.Win } {
+        let problem: str = try {
+            let program = bdictate.win.program_path()?
+            if args.len() == 3 && args[0] == "pack" {
+                let packed = bdictate.bundle.pack(std.sys.Fs.read(program)?, std.sys.Fs.read("${args[1]}/tokenizer.json")?, std.sys.Fs.read("${args[1]}/model.safetensors")?)?
+                std.sys.Fs.write(args[2], packed)?
+            } else {
+                serve(parse_options(args, program)?, program)?
+            }
+            return 0
+        } catch {
+            Misused { detail } => "$detail\n$USAGE",
+            bdictate.keyboard.Unknown { detail } => detail,
+            bdictate.win.Error { detail } => detail,
+            bdictate.bundle.Error { detail } => detail,
+            transcribe.weights.Error { detail } => detail,
+            std.sys.IoError { path, .. } => "could not read or write $path",
+            std.json.Bad { .. } | std.Malformed { .. } => "the model files are damaged",
+        }
+        std.sys.Stdio.eprintln(problem)
+        // The packed program has no console to print to.
+        let _ = bdictate.win.Win.message_box(0, std.sys.utf8_to_utf16_nul(problem), std.sys.utf8_to_utf16_nul("bdictate"), 0x10)
+        1
+    }
+}

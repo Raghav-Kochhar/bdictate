@@ -1,0 +1,68 @@
+/// Text on the Windows clipboard.
+namespace bdictate.clipboard
+
+priv const UNICODE_TEXT: u32 = 13
+priv const MOVEABLE: u32 = 2
+
+priv fn open() needs { bdictate.win.Win } fails { bdictate.win.Error } {
+    // Another program may hold the clipboard for a moment.
+    for _ in 0..20 {
+        if bdictate.win.Win.open_clipboard(0) != 0 { return }
+        bdictate.win.Win.sleep(25)
+    }
+    bdictate.win.refuse("open the clipboard")?
+}
+
+/// The text on the clipboard, or nothing if it holds something else.
+priv fn get() -> Option<str> needs { bdictate.win.Win } fails { bdictate.win.Error } {
+    open()?
+    defer { let _ = bdictate.win.Win.close_clipboard() }
+    let memory = bdictate.win.Win.get_clipboard(UNICODE_TEXT)
+    if memory == 0 { return .None }
+    let text = bdictate.win.Win.lock(memory)
+    let raw = bdictate.win.bytes_at(text, 2 * bdictate.win.Win.text_len(text).to_u64())
+    let _ = bdictate.win.Win.unlock(memory)
+    let units: Vec<u16> = []
+    for i in 0..raw.len() / 2 { units.push(std.bytes.load_u16_le(raw, 2 * i)) }
+    .Some(std.sys.utf16_to_utf8(units) catch { std.sys.Utf16Invalid { .. } => fail bdictate.win.Error { detail: "the clipboard text is damaged" } })
+}
+
+/// Puts `text` on the clipboard. With `history` off, Windows keeps it out of the clipboard history
+/// and cloud sync.
+pub fn set(text: str, history: bool) needs { bdictate.win.Win } fails { bdictate.win.Error } {
+    open()?
+    defer { let _ = bdictate.win.Win.close_clipboard() }
+    let _ = bdictate.win.Win.empty_clipboard()
+    put(UNICODE_TEXT, std.sys.utf8_to_utf16_nul(text))?
+    if !history {
+        // Only the presence of this format matters.
+        put(bdictate.win.Win.register_format(std.sys.utf8_to_utf16_nul("ExcludeClipboardContentFromMonitorProcessing")), [0])?
+    }
+}
+
+priv fn put(format: u32, units: Vec<u16>) needs { bdictate.win.Win } fails { bdictate.win.Error } {
+    let raw = std.bytes.Bytes.with_capacity(2 * units.len())
+    for u in units { raw.push_u16_le(u) }
+    let memory = bdictate.win.Win.alloc(MOVEABLE, raw.len())
+    if memory == 0 { bdictate.win.refuse("get memory for the clipboard")? }
+    bdictate.win.Win.copy_in(bdictate.win.Win.lock(memory), raw, raw.len())
+    let _ = bdictate.win.Win.unlock(memory)
+    if bdictate.win.Win.set_clipboard(format, memory) == 0 { bdictate.win.refuse("fill the clipboard")? }
+}
+
+/// The text selected in the focused window, or nothing. The clipboard gets its previous text back.
+pub fn selection() -> str needs { bdictate.win.Win } fails { bdictate.win.Error } {
+    let before = get()?
+    let sequence = bdictate.win.Win.clipboard_sequence()
+    // Not Ctrl+C: in a terminal with nothing selected, that would interrupt the running command.
+    bdictate.keyboard.press_ctrl(bdictate.keyboard.KEY_INSERT, bdictate.keyboard.EXTENDED)?
+    let deadline = bdictate.win.Win.ticks() + 500
+    while bdictate.win.Win.clipboard_sequence() == sequence {
+        if bdictate.win.Win.ticks() > deadline { return "" }
+        bdictate.win.Win.sleep(10)
+    }
+    let text = get()? ?? ""
+    // It may be a password that its program had kept out of the history.
+    if before is .Some(old) { set(old, false)? }
+    text
+}

@@ -1,0 +1,75 @@
+namespace transcribe.nn
+
+priv fn close(got: f32, want: f64, within: f64) -> bool { (got.to_f64() - want).abs() <= within }
+
+test "exp is accurate over the whole range" {
+    for i in 0u64..17000 {
+        let x = (i.to_f64() / 100.0 - 85.0).to_f32()
+        let want = x.to_f64().exp()
+        assert close(exp(std.simd.f32x8.splat(x)).lane(3), want, want * 0.0000004)
+    }
+}
+
+test "activations match their definitions" {
+    let x: Vec<f32> = [-100.0, -3.5, -0.5, 0.0, 0.25, 1.0, 4.0, 100.0]
+    let other: Vec<f32> = [2.0, -1.0, 0.5, 3.0, -4.0, 1.5, 0.0, 1.0]
+    let silued = x.clone()
+    silu(mut silued)
+    let both = x.clone()
+    both.append_copy(other)
+    let product: Vec<f32> = Vec.filled(8, 0.0)
+    swiglu(8, both, mut product)
+    let gated: Vec<f32> = Vec.filled(8, 0.0)
+    glu(other, x, mut gated)
+    for i in 0..x.len() {
+        let gate = 1.0 / (1.0 + (-x[i].to_f64()).exp())
+        assert close(silued[i], x[i].to_f64() * gate, 0.000002)
+        assert close(product[i], x[i].to_f64() * gate * other[i].to_f64(), 0.000005)
+        assert close(gated[i], other[i].to_f64() * gate, 0.000002)
+    }
+}
+
+test "softmax handles large scores and any length" {
+    for n in [1u64, 7, 8, 19] {
+        let x: Vec<f32> = []
+        for i in 0..n { x.push(500.0 + ((i * 5) % 7).to_f32()) }
+        let sum: f64 = 0.0
+        for v in x { sum += (v.to_f64() - 500.0).exp() }
+        let got = x.clone()
+        softmax(mut got)
+        for i in 0..n { assert close(got[i], (x[i].to_f64() - 500.0).exp() / sum, 0.0000005) }
+    }
+}
+
+test "rms_norm scales each row on its own" {
+    let weight: Vec<f32> = [1.0, 2.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.5]
+    let x: Vec<f32> = Vec.filled(16, 3.0)
+    for i in 8u64..16 { x[i] = -0.01 }
+    let y: Vec<f32> = Vec.filled(16, 0.0)
+    rms_norm(weight, x, mut y)
+    for i in 0u64..8 {
+        assert close(y[i], weight[i].to_f64(), 0.000001)
+        assert close(y[8 + i], -weight[i].to_f64(), 0.00001)
+    }
+}
+
+/// Position embeddings work because the product of two rotated vectors depends only on how far apart
+/// their positions are.
+test "rotation keeps products the same at equal distance" {
+    let r = rope(16, 50)
+    let a: Vec<f32> = []
+    let b: Vec<f32> = []
+    for i in 0u64..16 {
+        a.push(1.0 + i.to_f32() * 0.1)
+        b.push(2.0 - i.to_f32() * 0.2)
+    }
+    let near = [a.clone(), b.clone()]
+    rotate(r, 0, mut near[0])
+    rotate(r, 7, mut near[1])
+    let far = [a.clone(), b.clone()]
+    rotate(r, 40, mut far[0])
+    rotate(r, 47, mut far[1])
+    assert near[0][3] == a[3]
+    assert close(dot(near[0], near[1]), dot(far[0], far[1]).to_f64(), 0.00001)
+    assert (dot(near[0], near[1]) - dot(a, b)).abs() > 0.1
+}

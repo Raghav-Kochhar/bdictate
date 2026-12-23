@@ -1,0 +1,16 @@
+namespace transcribe.tokenizer
+
+priv const SMALL: str = r#"{"added_tokens":[{"id":3,"special":true},{"id":4,"special":true},{"id":5,"special":true},{"id":6,"special":true},{"id":7,"special":true},{"id":8,"special":true}],"model":{"vocab":{"\u2581":0,"\u2581caf":1,"<0xC3>":2,"<|startofcontext|>":3,"<|startoftranscript|>":4,"<|pnc|>":5,"<|clean|>":6,"<|en|>":7,"<|unklang|>":8,"<0xA9>":9,"\"s":10}}}"#
+
+test "tokens turn into text" {
+    let t = parse(SMALL)?
+    assert decode(t, [3, 1, 2, 9, 10, 1, 7]) == "caf\u{e9}\"s caf"
+    assert decode(t, []) == ""
+}
+
+test "the prompt names the mode and language" {
+    let t = parse(SMALL)?
+    assert prompt(t, "en", "clean")? == [0, 3, 4, 5, 6, 7]
+    assert prompt(t, "auto", "clean")? == [0, 3, 4, 5, 6, 8]
+    assert (try prompt(t, "xx", "clean")).is_err()
+}

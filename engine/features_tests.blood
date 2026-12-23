@@ -1,0 +1,33 @@
+namespace transcribe.features
+
+/// Expected values are from transformers 5.27.1 with dither off, on the same made-up signal.
+test "features match the official extractor" {
+    let samples: Vec<f32> = []
+    for i in 0u64..3300 {
+        let v = ((i * i * 7919 + i * 104729) % 2001).to_f64() - 1000.0
+        samples.push((v / 32768.0 * (1 + i / 800).to_f64()).to_f32())
+    }
+    let mel = provide { std.tasks.PoolTasks } { extract(extractor(), samples) }
+    assert mel.frames == 20
+    let want: Vec<(u64, u64, f32)> = [(0, 0, -1.042974), (0, 127, -2.322929), (3, 1, -0.778695), (7, 40, 0.858240), (11, 64, 0.653994), (15, 100, 1.023335), (19, 0, 0.976025), (19, 127, 1.484251)]
+    for w in want {
+        assert (mel.values[w.0 * BANDS + w.1] - w.2).abs() < 0.0005
+    }
+}
+
+/// Chunk lengths are from the same official code: it cuts at the quiet stretch.
+test "long audio is cut where it is quietest" {
+    let samples: Vec<f32> = Vec.filled(80 * 16000, 0.5)
+    for i in 515200..516800 { samples[i] = 0.0 }
+    for i in 1000000..1010000 { samples[i] = 0.1 }
+    let ends = chunk_ends(samples)
+    assert ends.len() == 3
+    assert ends[0] == 515200
+    assert ends[1] == 1000000
+    assert ends[2] == 1280000
+}
+
+test "audio of up to 35 seconds is one chunk" {
+    let samples: Vec<f32> = Vec.filled(MAX_CHUNK, 0.5)
+    assert chunk_ends(samples).len() == 1
+}

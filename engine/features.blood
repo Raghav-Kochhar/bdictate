@@ -1,0 +1,155 @@
+/// Turns 16 kHz mono audio into the log-mel features the encoder expects, following
+/// `CohereAsrFeatureExtractor` in Hugging Face transformers.
+///
+/// The official code also adds random noise of size 1e-5 ("dither") first. It is left out here so
+/// that results are repeatable.
+namespace transcribe.features
+
+pub const SAMPLE_RATE: u64 = 16000
+pub const BANDS: u64 = 128
+priv const HOP: u64 = 160
+priv const FFT: u64 = 512
+priv const WINDOW: u64 = 400
+priv const BINS: u64 = 257
+/// Longer audio is split into chunks.
+priv const MAX_CHUNK: u64 = 35 * 16000
+/// Frames in one parallel task.
+priv const TASK_FRAMES: u64 = 64
+/// How far back from the longest chunk to look for a quiet place to split.
+priv const SEARCH: u64 = 5 * 16000
+/// Length of each stretch whose loudness is compared.
+priv const QUIET: u64 = 1600
+
+/// `frames` rows of `BANDS` values.
+pub struct Mel {
+    pub frames: u64
+    pub values: Vec<f32>
+}
+
+/// The nonzero stretch of one triangular mel filter.
+priv struct Filter {
+    first: u64
+    weights: Vec<f32>
+}
+
+/// Tables that depend only on the settings above, built once.
+pub struct Extractor {
+    window: Vec<f32>
+    filters: Vec<Filter>
+}
+
+/// The Slaney mel scale: linear below 1000 Hz, logarithmic above.
+priv fn mel_to_hz(mel: f64) -> f64 {
+    if mel < 15.0 { 200.0 * mel / 3.0 } else { 1000.0 * ((6.4f64).ln() / 27.0 * (mel - 15.0)).exp() }
+}
+
+pub fn extractor() -> Extractor {
+    let window: Vec<f32> = []
+    for i in 0..WINDOW {
+        window.push((0.5 - 0.5 * (2.0 * std.f64.PI * i.to_f64() / (WINDOW - 1).to_f64()).cos()).to_f32())
+    }
+    let top = 15.0 + (8.0f64).ln() * 27.0 / (6.4f64).ln()
+    let filters: Vec<Filter> = []
+    for b in 0..BANDS {
+        let step = top / (BANDS + 1).to_f64()
+        let lo = mel_to_hz(b.to_f64() * step)
+        let mid = mel_to_hz((b + 1).to_f64() * step)
+        let hi = mel_to_hz((b + 2).to_f64() * step)
+        let first = BINS
+        let weights: Vec<f32> = []
+        for i in 0..BINS {
+            let hz = i.to_f64() * 8000.0 / (BINS - 1).to_f64()
+            let height = std.num.min((hz - lo) / (mid - lo), (hi - hz) / (hi - mid))
+            if height > 0.0 {
+                if first == BINS { first = i }
+                weights.push((height * 2.0 / (hi - lo)).to_f32())
+            }
+        }
+        filters.push(Filter { first: first, weights: weights })
+    }
+    Extractor { window: window, filters: filters }
+}
+
+/// Where to cut `samples` into chunks: the end of each one. Cuts fall in the quietest tenth of a
+/// second of the five seconds before the length limit.
+pub fn chunk_ends(samples: [f32]) -> Vec<u64> {
+    let n = samples.len()
+    let ends: Vec<u64> = []
+    let at: u64 = 0
+    while n - at > MAX_CHUNK {
+        let from = at + MAX_CHUNK - SEARCH
+        let best = std.f64.INFINITY
+        let cut = from
+        let i: u64 = 0
+        while i < SEARCH - QUIET {
+            let energy: f64 = 0.0
+            for x in samples[from + i..from + i + QUIET] { energy += x.to_f64() * x.to_f64() }
+            if energy < best {
+                best = energy
+                cut = from + i
+            }
+            i += QUIET
+        }
+        ends.push(cut)
+        at = cut
+    }
+    ends.push(n)
+    ends
+}
+
+/// Features of one chunk, with every band scaled to mean 0 and standard deviation 1.
+pub fn extract(ex: Extractor, samples: [f32]) -> Mel needs { std.tasks.Tasks } {
+    let frames = samples.len() / HOP
+    let values: Vec<f32> = Vec.filled(frames * BANDS, 0.0)
+    std.tasks.par_for_chunks_mut(mut values, TASK_FRAMES * BANDS) { task, mut part =>
+        log_mel(ex, samples, task * TASK_FRAMES, mut part)
+    }
+    normalize(mut values, frames)
+    Mel { frames: frames, values: values }
+}
+
+/// Fills `out` with the log-mel values of consecutive frames, starting at frame `first`.
+priv fn log_mel(ex: Extractor, samples: [f32], first: u64, mut out: [f32]) {
+    let n = samples.len()
+    let re: Vec<f32> = Vec.filled(FFT, 0.0)
+    let im: Vec<f32> = Vec.filled(FFT, 0.0)
+    let power: Vec<f32> = Vec.filled(BINS, 0.0)
+    for r in 0..out.len() / BANDS {
+        for x in mut re { x = 0.0 }
+        for x in mut im { x = 0.0 }
+        // Frame `t` is centred on sample `160 t`; samples outside the audio count as zero.
+        for i in 0..WINDOW {
+            let at = (first + r) * HOP + i
+            if at >= WINDOW / 2 && at - WINDOW / 2 < n {
+                let s = at - WINDOW / 2
+                let before = if s == 0 { 0.0 } else { samples[s - 1] }
+                re[(FFT - WINDOW) / 2 + i] = (samples[s] - 0.97 * before) * ex.window[i]
+            }
+        }
+        audio.fft_radix2_inplace(mut re, mut im, FFT)
+        for i in 0..BINS { power[i] = re[i] * re[i] + im[i] * im[i] }
+        for b in 0..BANDS {
+            let sum: f32 = 0.0
+            for i in 0..ex.filters[b].weights.len() { sum += ex.filters[b].weights[i] * power[ex.filters[b].first + i] }
+            // 2^-24 keeps the logarithm finite in digital silence.
+            out[r * BANDS + b] = (sum + 0.000000059604644775390625).ln()
+        }
+    }
+}
+
+priv fn normalize(mut values: Vec<f32>, frames: u64) {
+    for b in 0..BANDS {
+        let sum: f64 = 0.0
+        for t in 0..frames { sum += values[t * BANDS + b].to_f64() }
+        let mean = sum / frames.to_f64()
+        let squares: f64 = 0.0
+        for t in 0..frames {
+            let d = values[t * BANDS + b].to_f64() - mean
+            squares += d * d
+        }
+        let dev = (squares / (frames.to_f64() - 1.0)).sqrt() + 0.00001
+        for t in 0..frames {
+            values[t * BANDS + b] = ((values[t * BANDS + b].to_f64() - mean) / dev).to_f32()
+        }
+    }
+}

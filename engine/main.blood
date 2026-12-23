@@ -1,0 +1,71 @@
+/// Transcribes speech with Cohere Transcribe 2 Nano, on the CPU, entirely in Blood.
+namespace transcribe
+
+priv const USAGE: str = """
+usage: transcribe [--clean] MODEL_DIR LANGUAGE CLIP.wav...
+
+LANGUAGE is ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh or auto.
+--clean leaves out filler words and false starts.
+"""
+
+/// Clips transcribed together: enough to keep the decoder's batches full without holding back the
+/// first results for long.
+priv const TOGETHER: u64 = 16
+
+/// Prints one line of text for each clip.
+priv fn run(args: [str], mode: str) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { audio.Error, transcribe.weights.Error, transcribe.tokenizer.Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let start = std.perf.now_ns()
+    let engine = transcribe.engine.load(args[0])?
+    std.sys.Stdio.eprintln("loaded in ${(std.perf.now_ns() - start) / 1000000} ms")
+    let at: u64 = 2
+    while at < args.len() {
+        let end = std.num.min(at + TOGETHER, args.len())
+        let clips: Vec<transcribe.engine.Clip> = []
+        let samples: u64 = 0
+        for path in args[at..end] {
+            let clip = transcribe.engine.Clip { samples: transcribe.engine.read_clip(path)?, language: args[1].clone() }
+            samples += clip.samples.len()
+            clips.push(clip)
+        }
+        let from = std.perf.now_ns()
+        let texts = transcribe.engine.run(engine, clips, mode)?
+        let took = (std.perf.now_ns() - from) / 1000000
+        for text in texts { std.sys.Stdio.write_out("$text\n")? }
+        std.sys.Stdio.eprintln("${end - at} clips: ${samples / 16} ms of audio in $took ms")
+        at = end
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let args = std.os.args()
+    let clean = args.len() > 0 && args[0] == "--clean"
+    let skip: u64 = if clean { 1 } else { 0 }
+    let rest: [str] = args.view_of()[skip..args.len()]
+    provide { std.tasks.PoolTasks } {
+        let known = try {
+            if rest.len() > 0 && rest[0] == "tool" {
+                tool(rest[1..rest.len()])?
+            } else if rest.len() >= 3 {
+                run(rest, if clean { "clean" } else { "verbatim" })?
+                true
+            } else {
+                false
+            }
+        } catch {
+            audio.Error { detail } => return failed(detail),
+            transcribe.weights.Error { detail } => return failed(detail),
+            transcribe.tokenizer.Error { detail } => return failed(detail),
+            std.sys.IoError { path, .. } => return failed("could not read or write $path"),
+            std.json.Bad { .. } => return failed("the model's JSON is damaged"),
+            std.Malformed { .. } => return failed("the model files hold text that is not UTF-8"),
+            Wrong { detail } => return failed(detail),
+        }
+        if !known { std.sys.Stdio.eprintln(USAGE) }
+        if known { 0 } else { 2 }
+    }
+}
+
+priv fn failed(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: $why")
+    1
+}

@@ -1,0 +1,92 @@
+/// Recording from the default Windows microphone, as 16 kHz 16-bit mono samples.
+namespace bdictate.microphone
+
+pub const RATE: u32 = 16000
+priv const BUFFERS: u64 = 40
+/// 50 ms of sound.
+priv const BUFFER_BYTES: u64 = 1600
+/// The size of a `WAVEHDR`, and where it keeps the number of bytes recorded and its flags.
+priv const HEADER: u64 = 48
+priv const AT_RECORDED: u64 = 12
+priv const AT_FLAGS: u64 = 24
+priv const DONE: u32 = 1
+/// The device that follows the default microphone of Windows.
+priv const DEFAULT_DEVICE: u32 = 0xffff_ffff
+
+pub struct Microphone {
+    /// Memory for the headers and then the buffers, which Windows writes to while recording.
+    memory: u64
+    device: u64
+    /// The buffer that fills up next.
+    next: u64
+    pub audio: Vec<u8>
+}
+
+pub fn new() -> Microphone needs { bdictate.win.Win } fails { bdictate.win.Error } {
+    let memory = bdictate.win.Win.alloc(0, BUFFERS * (HEADER + BUFFER_BYTES))
+    if memory == 0 { bdictate.win.refuse("get memory for recording")? }
+    Microphone { memory: memory, device: 0, next: 0, audio: [] }
+}
+
+pub fn is_recording(m: Microphone) -> bool { m.device != 0 }
+
+pub fn start(mut m: Microphone) needs { bdictate.win.Win } fails { bdictate.win.Error } {
+    let format = bdictate.win.WaveFormat { tag: 1, channels: 1, rate: RATE, bytes_per_second: 2 * RATE, frame_bytes: 2, bits: 16, extra: 0 }
+    let device: u64 = 0
+    check(bdictate.win.Win.wave_open(mut device, DEFAULT_DEVICE, format, 0, 0, 0), "open the microphone")?
+    errdefer release(m, device)
+    for i in 0..BUFFERS {
+        let header = std.bytes.Bytes.new()
+        header.push_u64_le(m.memory + BUFFERS * HEADER + i * BUFFER_BYTES)
+        header.push_u32_le(BUFFER_BYTES.to_u32())
+        while header.len() < HEADER { header.push_byte(0) }
+        let at = m.memory + i * HEADER
+        bdictate.win.Win.copy_in(at, header, HEADER)
+        check(bdictate.win.Win.wave_prepare(device, at, HEADER.to_u32()), "prepare to record")?
+        check(bdictate.win.Win.wave_add(device, at, HEADER.to_u32()), "prepare to record")?
+    }
+    check(bdictate.win.Win.wave_start(device), "start recording")?
+    m.audio = []
+    m.next = 0
+    m.device = device
+}
+
+/// Takes in the sound recorded since the last call.
+pub fn poll(mut m: Microphone) needs { bdictate.win.Win } fails { bdictate.win.Error } {
+    while take(mut m) {
+        let at = m.memory + (m.next + BUFFERS - 1) % BUFFERS * HEADER
+        check(bdictate.win.Win.wave_add(m.device, at, HEADER.to_u32()), "keep recording")?
+    }
+}
+
+/// Stops and leaves the whole recording in `m.audio`, even if the microphone was unplugged.
+pub fn stop(mut m: Microphone) needs { bdictate.win.Win } {
+    let _ = bdictate.win.Win.wave_reset(m.device)
+    // Stopping hands back every buffer: the finished ones, the one being filled, then empty ones.
+    for _ in 0..BUFFERS {
+        if !take(mut m) { break }
+    }
+    release(m, m.device)
+    m.device = 0
+}
+
+/// Adds the next buffer to the recording if it is finished.
+priv fn take(mut m: Microphone) -> bool needs { bdictate.win.Win } {
+    let header = bdictate.win.bytes_at(m.memory + m.next * HEADER, HEADER)
+    if std.bytes.load_u32_le(header, AT_FLAGS) & DONE == 0 { return false }
+    let recorded = std.bytes.load_u32_le(header, AT_RECORDED).to_u64()
+    let sound = bdictate.win.bytes_at(m.memory + BUFFERS * HEADER + m.next * BUFFER_BYTES, recorded)
+    for b in sound { m.audio.push(b) }
+    m.next = (m.next + 1) % BUFFERS
+    true
+}
+
+priv fn release(m: Microphone, device: u64) needs { bdictate.win.Win } {
+    let _ = bdictate.win.Win.wave_reset(device)
+    for i in 0..BUFFERS { let _ = bdictate.win.Win.wave_unprepare(device, m.memory + i * HEADER, HEADER.to_u32()) }
+    let _ = bdictate.win.Win.wave_close(device)
+}
+
+priv fn check(code: u32, what: str) fails { bdictate.win.Error } {
+    if code != 0 { fail bdictate.win.Error { detail: "could not $what (sound error $code)" } }
+}
